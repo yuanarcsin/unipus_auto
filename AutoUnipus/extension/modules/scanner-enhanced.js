@@ -18,12 +18,19 @@
       console.log("[EnhancedScanner] 开始使用模板扫描:", template.siteName);
 
       this.questions = [];
+      this._excludeSelector = template.excludeContainers || null;
       const selectors = template.selectors;
 
       try {
         // 获取所有题目容器
-        const questionElements = document.querySelectorAll(
-          selectors.questionContainer
+        const rawElements = Array.from(
+          document.querySelectorAll(selectors.questionContainer)
+        );
+
+        // 去嵌套：外层容器（如 question-common-abs-question-container）会把内层
+        // 题目容器一起包进来，保留最内层，避免同一题被扫成多道
+        const questionElements = rawElements.filter(
+          (el) => !rawElements.some((other) => other !== el && el.contains(other))
         );
 
         if (questionElements.length === 0) {
@@ -32,7 +39,7 @@
         }
 
         console.log(
-          `[EnhancedScanner] 找到 ${questionElements.length} 个题目容器`
+          `[EnhancedScanner] 容器 ${rawElements.length} 个，去嵌套后 ${questionElements.length} 个`
         );
 
         // 遍历每个题目
@@ -113,6 +120,18 @@
         return null;
       }
 
+      // 多选修正：容器带 multipleChoice（或 internal 类名含 multiple）时按多选处理
+      const containerCls =
+        typeof element.className === "string" ? element.className : "";
+      const isMultiple =
+        /multipleChoice|multiple-choice|question-type-multiple/i.test(containerCls) ||
+        Boolean(element.querySelector(".multipleChoice, [class*='multipleChoice']"));
+      if (isMultiple && questionType !== "banked_cloze" && questionType !== "dropdown_select") {
+        questionType = "multiple";
+        typeSelectors =
+          (questionTypes && questionTypes.multiple_choice) || typeSelectors;
+      }
+
       // 构建题目对象
       const question = {
         index: index,
@@ -143,7 +162,7 @@
           }
         }
         question.inputs = this._parseInputs(element, { inputs: typeSelectors.blanks });
-      } else if (questionType === "fill" || questionType === "blank" || questionType === "fill_blank") {
+      } else if (questionType === "fill" || questionType === "blank" || questionType === "fill_blank" || questionType === "dropdown_select") {
         question.inputs = this._parseInputs(element, typeSelectors);
       }
 
@@ -215,17 +234,38 @@
      */
     _parseInputs(container, typeSelectors) {
       const inputs = [];
-      const inputElements = container.querySelectorAll(typeSelectors.inputs);
+      if (!typeSelectors.inputs) return inputs;
 
+      // 排除标记出来的非题目输入框（笔记搜索框、高亮输入等）
+      const exclude = this._getExcludeSelector(typeSelectors);
+      let inputElements = Array.from(container.querySelectorAll(typeSelectors.inputs));
+
+      if (exclude) {
+        inputElements = inputElements.filter((el) => !el.closest(exclude));
+      }
+
+      // 去重：同一 input 被多个选择器命中时只保留一次
+      const seen = new Set();
       inputElements.forEach((input) => {
-        const selector = this._generateSelector(input);
+        if (seen.has(input)) return;
+        seen.add(input);
+        if (input.disabled || input.readOnly) return;
         inputs.push({
-          selector: selector,
+          selector: this._generateSelector(input),
           element: input,
         });
       });
 
       return inputs;
+    }
+
+    /**
+     * 取排除选择器（模板顶层 excludeContainers）
+     * @private
+     */
+    _getExcludeSelector(typeSelectors) {
+      if (typeSelectors && typeSelectors.__exclude) return typeSelectors.__exclude;
+      return this._excludeSelector || null;
     }
 
     /**

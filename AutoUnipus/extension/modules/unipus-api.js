@@ -502,7 +502,13 @@
           if (answerContent.children) {
             for (const child of answerContent.children) {
               if (child.answers && child.answers.length > 0) {
-                result.answers.push(child.answers[0]);
+                // 多选题的 answers 是 ["A","B","E","F"]，必须整组保留；
+                // 填空题是 ["某个词"]，保持原来的扁平字符串
+                result.answers.push(
+                  child.answers.length === 1
+                    ? child.answers[0]
+                    : child.answers.slice()
+                );
               }
             }
           }

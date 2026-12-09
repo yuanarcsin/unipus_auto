@@ -6,19 +6,26 @@
     "*://ucloud.unipus.cn/*"
   ],
   "urlRegex": "^https?://(?:ucontent|ucloud)\\.unipus\\.cn/",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "createdAt": "2026-05-16",
-  "lastUpdated": "2026-05-20",
+  "lastUpdated": "2026-12-09",
   "description": "Unipus 外语教学平台练习题型（兼容新旧页面）",
   "selectors": {
     "questionContainer": "[class*='question-common-abs-choice'], [class*='question-common-abs-question-container'], [class*='question-abs-material']",
     "questionTypes": {
+      "dropdown_select": {
+        "detect": ".comp-scoop-reply-dropdown-selection",
+        "container": "[class*='dropdown-selection']",
+        "title": "[class*='question-basic'], [class*='material'] p, [class*='title']",
+        "inputs": ".fe-scoop .ant-dropdown-trigger, .fe-scoop .user-answer, [class*='scoop-select-wrapper'] .user-answer",
+        "clickTarget": "ant-dropdown-trigger"
+      },
       "banked_cloze": {
         "detect": ".question-abs-material-banked-cloze",
         "container": "[class*='banked-cloze']",
         "title": "[class*='question-basic'], [class*='material'] p, [class*='title']",
         "wordOptions": ".option",
-        "blanks": "[class*='banked-cloze-scoop'] input[type='text'], .fe-scoop input",
+        "blanks": "[class*='banked-cloze-scoop'] .comp-abs-input input, [class*='banked-cloze-scoop'] input, .fe-scoop .comp-abs-input input, .fe-scoop input",
         "wordBank": ".question-material-banked-cloze-reply",
         "clickTarget": "click_option_then_blank"
       },
@@ -33,27 +40,34 @@
       },
       "fill_blank": {
         "detect": ".question-abs-material-blank-filling",
-        "container": "[class*='blank-filling']",
+        "container": "[class*='blank-filling'], [class*='fill-blank-reply']",
         "title": "[class*='question-basic'], [class*='material'] p",
-        "inputs": "input[type='text'], textarea"
+        "inputs": ".fe-scoop .comp-abs-input input, .fe-scoop input, .comp-abs-input input, [class*='reply'] input:not([type]), [class*='reply'] input[type='text'], [class*='reply'] textarea"
       },
       "translation": {
         "detect": ".question-abs-material-translation",
         "container": "[class*='translation']",
         "title": "[class*='question-basic'], [class*='material'] p",
-        "inputs": "textarea, input[type='text']"
+        "inputs": "textarea, .comp-abs-input input, input:not([type]), input[type='text']"
       },
       "rewrite_sentence": {
         "detect": ".question-abs-material-rewrite",
         "container": "[class*='rewrite']",
         "title": "[class*='question-basic'], [class*='material'] p",
-        "inputs": "input[type='text'], textarea"
+        "inputs": "input:not([type]), input[type='text'], textarea"
       },
       "grammar_fill": {
         "detect": ".question-abs-material-grammar",
         "container": "[class*='grammar']",
         "title": "[class*='question-basic'], [class*='material'] p",
-        "inputs": "input[type='text']"
+        "inputs": "input:not([type]), input[type='text']"
+      },
+      "multiple_choice": {
+        "container": "[class*='multipleChoice']",
+        "title": ".ques-title, [class*='question-basic']",
+        "optionInput": ".option",
+        "optionLabel": ".option",
+        "clickTarget": ".option"
       },
       "choice": {
         "container": "[class*='question-common-abs-choice']",
@@ -66,10 +80,11 @@
       "blank": {
         "container": "[class*='question-common-abs-reply']:not([class*='choice'])",
         "title": ".ques-title, [class*='question-basic']",
-        "inputs": "input[type='text'], textarea"
+        "inputs": ".fe-scoop .comp-abs-input input, .fe-scoop input, .comp-abs-input input, input:not([type]), input[type='text'], textarea"
       }
     }
   },
+  "excludeContainers": ".pc-slier-note-container, .v3notes, [class*='mark-info'], [class*='show-mark-in'], [class*='notesSearch'], #ai-answer-assistant-panel",
   "features": {
     "hasQuestionIndex": false,
     "hasTypeAttribute": false,
@@ -78,5 +93,5 @@
     "autoScrollSupport": true,
     "isSPA": true
   },
-  "notes": "U校园 SPA。兼容旧版 question-abs-material 和新版 question-common-abs-question-container。新版选择题使用 div.option 而非 input[type='radio']。"
+  "notes": "U校园 SPA。1.2.0：新版填空题空位是 .comp-abs-input 包着的无 type <input>，旧选择器 input[type='text'] 匹配不到；已改为优先 .fe-scoop .comp-abs-input input，并新增 excludeContainers 排除笔记搜索框。banked_cloze 保持原有链路。"
 }

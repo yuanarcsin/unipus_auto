@@ -103,6 +103,8 @@
     return true;
   });
 
+  // 页面结构诊断：内容脚本跑在隔离世界，页面 Console 取不到这里的对象。
+  // 这里直接把结构算好回送给面板，由面板复制或打印。
   // 从 WeLearn 解析结果创建题目对象
   function createWelearnQuestions(answers) {
     const typeMap = {
@@ -229,6 +231,7 @@
       fill_blank: "fill",
       blank: "fill",
       banked_cloze: "banked_cloze",
+      dropdown_select: "dropdown_select",
       translation: "translation",
       rewrite_sentence: "rewrite_sentence",
       grammar_fill: "grammar_fill",
@@ -238,19 +241,26 @@
     // 多空位题型：需要聚合多个扁平后的 apiAnswers
     const multiInputTypes = new Set([
       "banked_cloze", "fill", "translation",
-      "rewrite_sentence", "grammar_fill",
+      "rewrite_sentence", "grammar_fill", "dropdown_select",
     ]);
 
     let ptr = 0; // apiAnswers 消费指针
 
-    questions.forEach((q) => {
+    questions.forEach((q, qi) => {
       if (ptr >= apiAnswers.length) return;
 
       const mappedType = typeMap[q.type] || q.type;
 
       if (multiInputTypes.has(mappedType)) {
-        // 聚合：按 inputs 数量消费连续 apiAnswers
-        const need = (q.inputs && q.inputs.length > 1) ? q.inputs.length : 1;
+        // 聚合：按空位数量消费连续 apiAnswers
+        const blankCount = (q.inputs && q.inputs.length) || 0;
+        let need = blankCount > 0 ? blankCount : 1;
+
+        // 页面上只剩这一题时，把剩余答案全吃下，避免多空题漏填
+        const isLastQuestion = qi === questions.length - 1;
+        const remaining = apiAnswers.length - ptr;
+        if (isLastQuestion && remaining > need) need = remaining;
+
         const merged = [];
         for (let j = 0; j < need && ptr < apiAnswers.length; j++, ptr++) {
           const a = apiAnswers[ptr];
@@ -272,13 +282,39 @@
           q.answer = api.answers[0];
           break;
         case "multiple":
-          q.answer = api.answers;
+          // U校园多选常返回一整串 "ABEF"，这里按字母拆开
+          q.answer = splitChoiceLetters(api.answers);
           break;
         default:
           q.answer = api.answers;
       }
       q._unipusAnswer = true;
     });
+  }
+
+  // 把 ["ABEF"] / ["A","B"] / [["A","B","E","F"]] / "ABEF" 统一成 ["A","B","E","F"]
+  function splitChoiceLetters(answers) {
+    const out = [];
+    const push = (v) => {
+      if (Array.isArray(v)) {
+        v.forEach(push);
+        return;
+      }
+      const s = String(v == null ? "" : v).trim();
+      if (!s) return;
+      if (/^[A-Za-z]{2,}$/.test(s)) {
+        s.toUpperCase()
+          .split("")
+          .forEach((c) => {
+            if (!out.includes(c)) out.push(c);
+          });
+      } else {
+        const u = s.toUpperCase();
+        if (!out.includes(u)) out.push(u);
+      }
+    };
+    push(answers);
+    return out;
   }
 
   // 处理扫描请求
@@ -1063,10 +1099,17 @@ ${payload}`;
         sendLog("info", `正在获取第 ${i + 1} 题的答案...`);
         const answer = await getAIAnswerForQuestion(question);
 
-        if (answer && answer.answer) {
+        if (answer && hasUsableAnswer(answer.answer)) {
           question.answer = answer.answer;
           question.explanation = answer.explanation;
-          await applyAnswerDirectly(question);
+          const applied = await applyAnswerDirectly(question);
+          if (applied === false) {
+            sendLog(
+              "warning",
+              `第 ${i + 1} 题有答案但没能填进去（${question.type || "未知题型"}）`
+            );
+            continue;
+          }
           question.answered = true;
           answeredCount++;
           updateStats();
@@ -1211,27 +1254,215 @@ ${payload}`;
 
   // 直接应用答案（使用AI返回的选择器）
   async function applyAnswerDirectly(question) {
+    // 拖动配对 / 上下连线题：DOM 结构与其它题型完全不同，先单独识别
+    if (document.querySelector(".sortable-list-wrapper, #pc-sequence-view")) {
+      return applySequenceAnswerDirectly(question);
+    }
     // 标准化题型名（模板识别名 → 内部名）
     const qtype = normalizeQuestionType(question.type);
     switch (qtype) {
       case "single":
-        await applySingleAnswerDirectly(question);
-        break;
+        return applySingleAnswerDirectly(question);
       case "multiple":
-        await applyMultipleAnswerDirectly(question);
-        break;
+        return applyMultipleAnswerDirectly(question);
       case "fill":
       case "translation":
       case "rewrite_sentence":
       case "grammar_fill":
-        await applyFillAnswerDirectly(question);
-        break;
+        return applyFillAnswerDirectly(question);
       case "banked_cloze":
-        await applyBankedClozeAnswer(question);
-        break;
+        return applyBankedClozeAnswer(question);
+      case "dropdown_select":
+        return applyDropdownSelectAnswer(question);
     }
+    // 没有对应处理器：明确返回 false，别当成功
+    return false;
   }
 
+  // 判断答案是否真的有内容：[] / [""] / "<p></p>" 都算空
+  function hasUsableAnswer(raw) {
+    if (raw == null) return false;
+    const list = Array.isArray(raw) ? raw.flat(4) : [raw];
+    return list.some((v) => {
+      if (v == null) return false;
+      const s = String(v)
+        .replace(/<[^>]*>/g, "")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&")
+        .trim();
+      return s.length > 0;
+    });
+  }
+
+  // ===== 拖动配对 / 上下连线题（.sortable-list-wrapper） =====
+  function readSequenceState() {
+    const wrap = document.querySelector(".sortable-list-wrapper");
+    if (!wrap) return null;
+    const kids = Array.from(wrap.children);
+    const words = kids.filter((n) => (n.className || "").includes("sortable-list-question-no"));
+    const replies = kids.filter((n) =>
+      (n.className || "").includes("sequence-reply-view-item-text")
+    );
+    const letterOf = (n) => {
+      const span = n.querySelector("span");
+      const s = ((span && span.textContent) || "").trim();
+      const m = s.match(/^([A-Za-z])\s*[.．、]/);
+      return m ? m[1].toUpperCase() : "";
+    };
+    return { wrap, words, replies, letters: replies.map(letterOf) };
+  }
+
+  function targetLettersOf(raw) {
+    const list = Array.isArray(raw) ? raw.flat(4) : [raw];
+    return list
+      .map((v) => String(v == null ? "" : v).trim().toUpperCase())
+      .filter((v) => /^[A-Z]$/.test(v));
+  }
+
+  // 策略 1：点开一行，看是否弹出选项菜单
+  async function sequenceTryClickMenu(targets) {
+    const want = targets.join("");
+    for (let i = 0; i < targets.length; i++) {
+      const st = readSequenceState();
+      if (!st) return false;
+      if (st.letters[i] === targets[i]) continue;
+      dispatchMouseSequence(st.replies[i]);
+      await sleep(350);
+      const roots = Array.from(
+        document.querySelectorAll(
+          ".ant-dropdown:not(.ant-dropdown-hidden), .ant-select-dropdown:not(.ant-select-dropdown-hidden)"
+        )
+      );
+      let picked = false;
+      for (const root of roots) {
+        const items = Array.from(
+          root.querySelectorAll("li, .ant-select-item, .ant-dropdown-menu-item")
+        );
+        const hit = items.find((it) => {
+          const s = (it.textContent || "").trim();
+          const m = s.match(/^([A-Za-z])\s*[.．、]/);
+          return m && m[1].toUpperCase() === targets[i];
+        });
+        if (hit) {
+          hit.click();
+          picked = true;
+          await sleep(250);
+          break;
+        }
+      }
+      if (!picked) {
+        document.body.click();
+        await sleep(120);
+      }
+    }
+    const after = readSequenceState();
+    if (after && after.letters.join("") === want) {
+      sendLog("success", "配对题：通过选项菜单完成");
+      return true;
+    }
+    return false;
+  }
+
+  // 策略 2：鼠标拖拽（mousedown → mousemove → mouseup）
+  async function sequenceTryDrag(targets) {
+    const want = targets.join("");
+    for (let i = 0; i < targets.length; i++) {
+      const st = readSequenceState();
+      if (!st) return false;
+      if (st.letters[i] === targets[i]) continue;
+      const srcIdx = st.letters.indexOf(targets[i]);
+      if (srcIdx < 0) return false;
+      const src = st.replies[srcIdx];
+      const dst = st.replies[i];
+      const a = src.getBoundingClientRect();
+      const b = dst.getBoundingClientRect();
+      const ax = a.left + 10;
+      const ay = a.top + a.height / 2;
+      const bx = b.left + 10;
+      const by = b.top + b.height / 2;
+      src.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, clientX: ax, clientY: ay })
+      );
+      await sleep(120);
+      for (let k = 1; k <= 8; k++) {
+        document.dispatchEvent(
+          new MouseEvent("mousemove", {
+            bubbles: true,
+            clientX: ax + ((bx - ax) * k) / 8,
+            clientY: ay + ((by - ay) * k) / 8,
+          })
+        );
+        await sleep(40);
+      }
+      document.dispatchEvent(
+        new MouseEvent("mouseup", { bubbles: true, clientX: bx, clientY: by })
+      );
+      await sleep(250);
+    }
+    const after = readSequenceState();
+    if (after && after.letters.join("") === want) {
+      sendLog("success", "配对题：通过拖拽完成");
+      return true;
+    }
+    return false;
+  }
+
+  // 策略 3：直接重排 DOM（平台只按节点顺序取答案时有效）
+  async function sequenceTryReorder(targets) {
+    const want = targets.join("");
+    for (let round = 0; round < 3; round++) {
+      const st = readSequenceState();
+      if (!st) return false;
+      if (st.letters.join("") === want) return true;
+      for (let i = 0; i < st.replies.length; i++) {
+        if (st.letters[i] === targets[i]) continue;
+        let j = -1;
+        for (let k = i + 1; k < st.letters.length; k++) {
+          if (st.letters[k] === targets[i]) { j = k; break; }
+        }
+        if (j < 0) break;
+        const a = st.replies[i];
+        const b = st.replies[j];
+        const mark = document.createComment("swap");
+        a.parentNode.insertBefore(mark, a);
+        b.parentNode.insertBefore(a, b);
+        mark.parentNode.insertBefore(b, mark);
+        mark.remove();
+        await sleep(120);
+      }
+      await sleep(300);
+      const after = readSequenceState();
+      if (after && after.letters.join("") === want) {
+        sendLog("success", "配对题：已按答案重排节点");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function applySequenceAnswerDirectly(question) {
+    const st = readSequenceState();
+    if (!st || st.replies.length === 0) return false;
+    const targets = targetLettersOf(question.answer);
+    if (targets.length !== st.replies.length) {
+      sendLog(
+        "warning",
+        `配对题：答案 ${targets.length} 个，页面 ${st.replies.length} 个，数量对不上`
+      );
+      return false;
+    }
+    const want = targets.join("");
+    if (st.letters.join("") === want) {
+      sendLog("info", "配对题：当前顺序已经正确");
+      return true;
+    }
+    sendLog("info", `配对题：目标 ${want}，当前 ${st.letters.join("")}`);
+    if (await sequenceTryClickMenu(targets)) return true;
+    if (await sequenceTryDrag(targets)) return true;
+    if (await sequenceTryReorder(targets)) return true;
+    sendLog("warning", "配对题：三种方式都没生效，跳过提交");
+    return false;
+  }
   // 题型名标准化
   function normalizeQuestionType(type) {
     const map = {
@@ -1266,6 +1497,17 @@ ${payload}`;
       return;
     }
 
+    // 回退：按选项文本匹配（答案返文本而不是字母时；单字母不参与，避免误命中）
+    if (!/^[A-Za-z]$/.test(answerRaw)) {
+      const wantTxt = answerRaw.replace(/\s+/g, " ").trim().toLowerCase();
+      const byText = (question.options || []).find((o) => {
+        const t = String(o.text || "").replace(/\s+/g, " ").trim().toLowerCase();
+        return t && (t === wantTxt || t.includes(wantTxt) || wantTxt.includes(t));
+      });
+      if (byText) {
+        await clickOptionElement(byText);
+      }
+    }
   }
 
   async function clickOptionElement(option) {
@@ -1273,49 +1515,133 @@ ${payload}`;
     if (!element && option.selector) {
       element = safeQuerySelector(option.selector);
     }
-    if (element) {
-      await clickElement(element);
-      console.log(`[AI答题助手] 单选已点击: ${option.label}`);
-    } else {
+    if (!element) {
       console.warn(`[AI答题助手] 找不到选项元素: ${option.label}, selector: ${option.selector}`);
+      return false;
     }
+    const ok = await clickChoiceOption(element);
+    console.log(
+      ok
+        ? `[AI答题助手] 选项已选中: ${option.label}`
+        : `[AI答题助手] 选项点击后未选中: ${option.label}`
+    );
+    return ok;
+  }
+
+  // 选项是否处于选中态（U校园 .option 用类名标记，不写 aria）
+  function isOptionSelected(el) {
+    if (!el) return false;
+    for (let cur = el; cur && cur !== document.body; cur = cur.parentElement) {
+      const cls = typeof cur.className === "string" ? cur.className : "";
+      if (/(^|[\s_-])(selected|checked|active|chosen|isSelected|isChecked)([\s_-]|$)/i.test(cls)) {
+        return true;
+      }
+      const aria = cur.getAttribute && cur.getAttribute("aria-checked");
+      if (aria === "true") return true;
+      const input = cur.querySelector && cur.querySelector("input[type='radio'], input[type='checkbox']");
+      if (input && input.checked) return true;
+    }
+    return false;
+  }
+
+  // 点击一个选项：只发一次点击序列，并在点后校验选中态。
+  // 站点对 .option 是"切换"语义，重复点击会把刚选中的又取消，
+  // 所以这里绝不重复点，且点击前先判断是否已选中。
+  async function clickChoiceOption(el) {
+    if (!el) return false;
+    if (isOptionSelected(el)) return true;
+
+    const radio =
+      el.tagName === "INPUT"
+        ? el
+        : el.querySelector && el.querySelector("input[type='radio'], input[type='checkbox']");
+    if (radio) {
+      radio.click();
+      await sleep(120);
+      if (isOptionSelected(el)) return true;
+    }
+
+    // 单次点击序列（顺序正确：pointer → mouse → click）
+    const fire = (target) => {
+      ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach((type) => {
+        target.dispatchEvent(
+          new MouseEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            button: 0,
+          })
+        );
+      });
+    };
+
+    fire(el);
+    await sleep(200);
+    if (isOptionSelected(el)) return true;
+
+    // 兜底：点内层文本/字母节点
+    const inner =
+      el.querySelector(".content") || el.querySelector(".caption") || el.querySelector("p");
+    if (inner) {
+      fire(inner);
+      await sleep(200);
+      if (isOptionSelected(el)) return true;
+    }
+
+    // 最后一招：原生 click
+    if (typeof el.click === "function") {
+      el.click();
+      await sleep(200);
+      if (isOptionSelected(el)) return true;
+    }
+
+    return false;
   }
 
   // 多选题 - 点击所有正确选项
   async function applyMultipleAnswerDirectly(question) {
-    let answers = question.answer;
-
-    // 确保answers是数组
-    if (typeof answers === "string") {
-      answers = answers
-        .split("")
-        .filter((c) => /[A-Z]/i.test(c))
-        .map((c) => c.toUpperCase());
-    } else if (Array.isArray(answers)) {
-      answers = answers.map((a) => String(a).toUpperCase());
-    }
-
+    // 统一成字母/文本数组：兼容 "ABEF"、["A","B"]、[["A","B","E","F"]]
+    let answers = splitChoiceLetters(question.answer);
     console.log(`[AI答题助手] 多选答案:`, answers);
 
+    let ok = 0;
+    const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+    // 只有长度 > 1 的答案才参与文本匹配，否则单字母 "a" 会命中所有含 a 的选项
+    const answerTexts = answers.map(norm).filter((a) => a.length > 1);
+
     for (const option of question.options) {
-      if (answers.includes(option.label.toUpperCase())) {
-        let element = option.element;
+      const labelHit = answers.includes(String(option.label).toUpperCase());
+      const optText = norm(option.text);
+      const textHit =
+        answerTexts.length > 0 &&
+        optText &&
+        answerTexts.some(
+          (a) => a === optText || optText.includes(a) || a.includes(optText)
+        );
 
-        if (!element && option.selector) {
-          element = safeQuerySelector(option.selector);
-        }
+      if (!labelHit && !textHit) continue;
 
-        if (element) {
-          await clickElement(element);
-          console.log(`[AI答题助手] 多选已点击: ${option.label}`);
-          await sleep(200);
-        } else {
-          console.warn(
-            `[AI答题助手] 找不到选项元素: ${option.label}, selector: ${option.selector}`
-          );
-        }
+      let element = option.element;
+      if (!element && option.selector) {
+        element = safeQuerySelector(option.selector);
       }
+
+      if (!element) {
+        console.warn(
+          `[AI答题助手] 找不到选项元素: ${option.label}, selector: ${option.selector}`
+        );
+        continue;
+      }
+
+      if (await clickChoiceOption(element)) {
+        ok++;
+        console.log(`[AI答题助手] 多选已选中: ${option.label}`);
+      } else {
+        console.warn(`[AI答题助手] 多选点击后未选中: ${option.label}`);
+      }
+      await sleep(200);
     }
+    console.log(`[AI答题助手] 多选完成 ${ok}/${answers.length}`);
   }
 
   // 填空题 - 填写答案（每个空填对应的答案）
@@ -1347,13 +1673,481 @@ ${payload}`;
       return;
     }
 
-    // 每个空填对应答案
+    // 每个空填对应答案（并列答案取第一个候选）
     for (let i = 0; i < inputElements.length; i++) {
-      const val = i < answers.length ? String(answers[i]) : "";
+      const raw = i < answers.length ? answers[i] : "";
+      const val = pickFillVariant(raw);
+      if (val !== String(raw).trim()) {
+        console.log(
+          `[AI答题助手] 第 ${i + 1} 空并列答案取第一项: ${JSON.stringify(raw)} -> "${val}"`
+        );
+      }
       await fillInput(inputElements[i], val);
       await sleep(100);
     }
     console.log(`[AI答题助手] 填空已填写: ${answers.join(', ')}`);
+  }
+  // 同一空位的多个可接受答案，平台用的是数组：["ask for help","seek help"]。
+  // 只认这种结构：数组取第一个非空项。
+  // 不按逗号/斜杠切分字符串 —— 英文句子里的逗号同样会被误当成并列，
+  // 之前那种启发式判断在中英文整句上都会切错。
+  function pickFillVariant(raw) {
+    if (raw == null) return "";
+
+    if (Array.isArray(raw)) {
+      const first = raw.find((x) => x != null && String(x).trim() !== "");
+      return first == null ? "" : stripHtmlText(first);
+    }
+
+    return stripHtmlText(raw);
+  }
+
+  // 答案里可能带 <p>/<br> 等标记，直接写进输入框会出现字面标签
+  function stripHtmlText(raw) {
+    return String(raw == null ? "" : raw)
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/<\/?[a-zA-Z][^>]*>/g, "")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  // 下拉选择题（段落匹配等）：点开 trigger → 从弹出的菜单里按序选
+  // 关键约束：
+  //   1) antd trigger 是"点击切换"，只能发一次原生 click，合成序列会开了又关
+  //   2) 菜单可能向上或向下弹，会盖住相邻空位 —— 每步先等上一个菜单真正消失
+  //   3) 点 trigger 前用 elementFromPoint 校验坐标没有遮挡，否则滚动重试
+  async function applyDropdownSelectAnswer(question) {
+    let answers = question.answer;
+    if (!Array.isArray(answers)) answers = [answers];
+    answers = answers.map((a) => String(a == null ? "" : a).trim());
+
+    const triggers = (question.inputs || [])
+      .map((inp) => inp.element || (inp.selector ? safeQuerySelector(inp.selector) : null))
+      .filter(Boolean);
+
+    if (triggers.length === 0) {
+      sendLog("warning", "找不到下拉选择触发器（模板 dropdown_select 未匹配）");
+      return;
+    }
+
+    let filled = 0;
+    const total = Math.min(triggers.length, answers.length);
+    sendLog("info", `下拉题：${triggers.length} 个空 / ${answers.length} 个答案`);
+
+    for (let i = 0; i < total; i++) {
+      const answer = answers[i];
+      if (!answer) continue;
+      const trigger = triggers[i];
+
+      const optionTexts = getDropdownOptionTexts(trigger);
+      const wantText = pickOptionText(answer, optionTexts);
+      if (!wantText) {
+        sendLog(
+          "warning",
+          `第 ${i + 1} 空答案 ${answer} 无法映射到选项（候选 ${optionTexts.length} 个）`
+        );
+        continue;
+      }
+
+      const beforeText = readAnswerText(trigger);
+      // 已经是目标值 → 跳过；否则一律重设（修掉上一轮可能写错的值）
+      if (beforeText === wantText) {
+        filled++;
+        sendLog("success", `第 ${i + 1} 空已是「${beforeText}」，跳过`);
+        continue;
+      }
+      sendLog("info", `第 ${i + 1} 空：当前「${beforeText}」→ 选「${wantText}」`);
+
+      let ok = false;
+      for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+        await closeAnyDropdown(true);
+        await sleep(120);
+
+        // 滚动到可点位置，并校验没有被残留菜单遮挡
+        const clickable = await ensureTriggerClickable(trigger);
+        if (!clickable) {
+          sendLog("warning", `第 ${i + 1} 空被遮挡，无法点击`);
+          break;
+        }
+
+        trigger.click();
+
+        const hit = await waitForMenuOption(wantText, optionTexts, 1600, trigger);
+        if (!hit) {
+          if (attempt === 0) {
+            await closeAnyDropdown(true);
+            await sleep(100);
+            dispatchMouseSequence(trigger);
+            await sleep(200);
+            const retryHit = await waitForMenuOption(wantText, optionTexts, 1200, trigger);
+            if (retryHit) {
+              await clickMenuOption(retryHit, trigger);
+              ok = readAnswerText(trigger) === wantText;
+            }
+          }
+          if (!ok) {
+            sendLog("warning", `第 ${i + 1} 空未弹出含「${wantText}」的菜单`);
+          }
+          continue;
+        }
+
+        await clickMenuOption(hit, trigger);
+        ok = (await confirmFilled(trigger)) || readAnswerText(trigger) === wantText;
+        if (!ok && attempt === 0) {
+          await closeAnyDropdown(true);
+        }
+      }
+
+      const afterText = readAnswerText(trigger);
+      if (ok && afterText === wantText) {
+        filled++;
+        sendLog("success", `第 ${i + 1} 空已选「${afterText}」`);
+      } else {
+        sendLog(
+          "warning",
+          `第 ${i + 1} 空未能填上（当前「${afterText}」，应选「${wantText}」）`
+        );
+      }
+
+      await closeAnyDropdown(true);
+      await sleep(100);
+    }
+
+    sendLog("info", `下拉选择完成 ${filled}/${total}`);
+  }
+
+  function getAnswerTextNode(trigger) {
+    return trigger.querySelector(".user-answer-text") || trigger;
+  }
+
+  // 读该空当前显示的选择值（空则返回「点击选择」）
+  function readAnswerText(trigger) {
+    const node = getAnswerTextNode(trigger);
+    const t = String(node.textContent || "").replace(/\s+/g, " ").trim();
+    if (!t || t.includes("点击选择")) return "点击选择";
+    return t;
+  }
+
+  // 下拉占位判断。
+  // 站点的可靠状态在 .user-answer 上：空 → class 含 empty，已选 → 含 selected。
+  // 只看文本会被整段菜单文本骗到（菜单也在这个 span 里），所以类名优先。
+  function isDropdownEmpty(textNode) {
+    if (!textNode) return true;
+
+    const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
+    const t = norm(textNode.textContent);
+
+    // 先看类名
+    const ua =
+      (textNode.classList && textNode.classList.contains("user-answer")
+        ? textNode
+        : textNode.closest && textNode.closest(".user-answer")) || null;
+    if (ua) {
+      if (ua.classList.contains("selected")) return false;
+      if (ua.classList.contains("empty")) return true;
+    }
+
+    // 退化到文本
+    if (t === "" || t.includes("点击选择")) return true;
+    return false;
+  }
+
+  async function confirmFilled(trigger) {
+    for (let k = 0; k < 6; k++) {
+      if (!isDropdownEmpty(getAnswerTextNode(trigger))) return true;
+      await sleep(100);
+    }
+    return false;
+  }
+
+  // 从 scoop-select-wrapper 的隐藏测量层读出全部选项文本（顺序即 A,B,C...）
+  function getDropdownOptionTexts(trigger) {
+    const wrapper =
+      trigger.closest(".scoop-select-wrapper") || trigger.closest(".fe-scoop");
+    if (!wrapper) return [];
+    const texts = [];
+    wrapper.querySelectorAll("i, p").forEach((el) => {
+      if (el.children.length > 1) return;
+      const t = String(el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!t || t.length > 80) return;
+      if (!texts.includes(t)) texts.push(t);
+    });
+    return texts;
+  }
+
+  // 字母答案 → 选项文本（A→第1项，H→第8项）
+  function pickOptionText(answer, optionTexts) {
+    if (!optionTexts.length) return null;
+    if (/^[A-Z]$/i.test(answer)) {
+      const idx = answer.toUpperCase().charCodeAt(0) - 65;
+      if (idx >= 0 && idx < optionTexts.length) return optionTexts[idx];
+      return null;
+    }
+    const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const want = norm(answer);
+    return (
+      optionTexts.find((t) => norm(t) === want) ||
+      optionTexts.find((t) => norm(t).includes(want)) ||
+      null
+    );
+  }
+
+  function isElementVisible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return false;
+    const st = getComputedStyle(el);
+    if (st.visibility === "hidden" || st.display === "none") return false;
+    if (Number(st.opacity || 1) < 0.1) return false;
+    return true;
+  }
+
+  // 找当前可见的菜单根（antd portal 挂在 body 末尾）
+  function getOpenDropdownRoots() {
+    const roots = [];
+    document
+      .querySelectorAll(
+        ".ant-dropdown, .ant-select-dropdown, [class*='dropdown-menu'], [class*='select-dropdown']"
+      )
+      .forEach((el) => {
+        if (el.classList.contains("ant-dropdown-hidden")) return;
+        if (el.classList.contains("ant-select-dropdown-hidden")) return;
+        if (!isElementVisible(el)) return;
+        roots.push(el);
+      });
+    return roots;
+  }
+
+  // 取某个空位自己的菜单项。
+  // 这个站点的下拉不是 body portal：每个空的 .ant-dropdown 就嵌在它自己的
+  // .scoop-select-wrapper 里，未展开时带 ant-dropdown-hidden。
+  // 按 wrapper 隔离可以彻底避免"点到别的空的菜单"。
+  function getBlankMenuItems(trigger) {
+    const wrapper =
+      trigger.closest(".scoop-select-wrapper") || trigger.closest(".fe-scoop");
+    if (!wrapper) return { items: [], menu: null, open: false };
+
+    const menus = Array.from(wrapper.querySelectorAll(".ant-dropdown"));
+    const openMenu = menus.find(
+      (m) =>
+        !m.classList.contains("ant-dropdown-hidden") &&
+        !m.classList.contains("ant-select-dropdown-hidden")
+    );
+    const menu = openMenu || menus[0] || wrapper.querySelector(".ant-dropdown-menu") || wrapper;
+
+    let items = Array.from(
+      menu.querySelectorAll(".ant-dropdown-menu-item, [role='menuitem']")
+    );
+    if (!items.length) items = Array.from(menu.querySelectorAll("li"));
+    if (!items.length) items = Array.from(menu.querySelectorAll(".select-option"));
+
+    return { items, menu, open: Boolean(openMenu) };
+  }
+
+  // 按答案取菜单项：优先 data-menu-id 末字母（...-A ~ ...-H），再按索引，最后按文本
+  function pickMenuItem(items, answer, optionTexts) {
+    const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!items.length) return null;
+
+    if (/^[A-Z]$/i.test(answer)) {
+      const L = answer.toUpperCase();
+      const byId = items.find((el) => {
+        const id = el.getAttribute("data-menu-id") || "";
+        return id.endsWith("-" + L) || id.endsWith(L);
+      });
+      if (byId) return byId;
+      const idx = L.charCodeAt(0) - 65;
+      if (idx >= 0 && idx < items.length) return items[idx];
+      return null;
+    }
+
+    const want = norm(answer);
+    return (
+      items.find((el) => norm(el.textContent) === want) ||
+      items.find((el) => norm(el.textContent).includes(want)) ||
+      null
+    );
+  }
+
+  // 轮询等该空的菜单展开并取出目标项
+  async function waitForMenuOption(wantText, optionTexts, timeoutMs, trigger) {
+    const deadline = Date.now() + timeoutMs;
+    let last = null;
+
+    while (Date.now() < deadline) {
+      const { items, open } = getBlankMenuItems(trigger);
+      if (items.length) {
+        const hit = pickMenuItem(items, wantText, optionTexts);
+        if (hit) {
+          last = hit;
+          // 菜单已展开就直接返回；未展开再多等一会（antd 展开是同步 class 变化）
+          if (open) return hit;
+        }
+      }
+      await sleep(100);
+    }
+    // 超时：若已经定位到项但菜单没展开，返回它让上层尝试点击
+    return last;
+  }
+
+  // 兜底：在该空位 wrapper 内找可见的、文本等于目标的节点
+  function findVisibleOptionGlobal(want, trigger) {
+    const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
+    const wrapper =
+      (trigger && (trigger.closest(".scoop-select-wrapper") || trigger.closest(".fe-scoop"))) ||
+      document;
+    const candidates = [];
+
+    wrapper.querySelectorAll("li, div, span, p, i, a").forEach((el) => {
+      if (el.children.length > 1) return;
+      if (norm(el.textContent) !== want) return;
+      if (!isElementVisible(el)) return;
+      if (
+        el.closest(
+          "[style*='visibility: hidden'], [style*='visibility:hidden'], [style*='visibility: collapse']"
+        )
+      ) {
+        return;
+      }
+      // 不能是 trigger 自身显示出来的答案文本
+      if (trigger && trigger.contains(el)) return;
+      candidates.push(el);
+    });
+
+    if (!candidates.length) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    // 多个候选：取离 trigger 最近的那一个（菜单总是贴着 trigger 弹出）
+    if (trigger) {
+      const tr = trigger.getBoundingClientRect();
+      const tcx = tr.left + tr.width / 2;
+      const tcy = tr.top + tr.height / 2;
+      candidates.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const da = Math.abs(ra.left + ra.width / 2 - tcx) + Math.abs(ra.top + ra.height / 2 - tcy);
+        const db = Math.abs(rb.left + rb.width / 2 - tcx) + Math.abs(rb.top + rb.height / 2 - tcy);
+        return da - db;
+      });
+    }
+    return candidates[0];
+  }
+
+  async function clickMenuOption(el, trigger) {
+    try {
+      el.scrollIntoView({ block: "nearest" });
+    } catch (_) {}
+    await sleep(60);
+    el.click();
+    await sleep(300);
+
+    // 点完没变化：rc-menu 可能监听 mousedown，补一次完整序列
+    if (trigger && isDropdownEmpty(getAnswerTextNode(trigger))) {
+      dispatchMouseSequence(el);
+      await sleep(260);
+    }
+  }
+
+  // 点 trigger 前确保坐标处没有别的东西挡住（向上弹的菜单会盖住上面的空）
+  async function ensureTriggerClickable(trigger) {
+    for (let k = 0; k < 4; k++) {
+      try {
+        trigger.scrollIntoView({ block: "center", inline: "nearest" });
+      } catch (_) {}
+      await sleep(150);
+
+      const r = trigger.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) {
+        await sleep(150);
+        continue;
+      }
+      // 靠近视口边缘时留出余量，避免菜单贴边向上弹
+      const vh = window.innerHeight;
+      if (r.top < 80) window.scrollBy(0, -160);
+      if (r.bottom > vh - 80) window.scrollBy(0, 160);
+      await sleep(120);
+
+      const r2 = trigger.getBoundingClientRect();
+      const cx = Math.min(Math.max(r2.left + r2.width / 2, 1), window.innerWidth - 1);
+      const cy = Math.min(Math.max(r2.top + r2.height / 2, 1), window.innerHeight - 1);
+      const top = document.elementFromPoint(cx, cy);
+
+      if (!top) {
+        await sleep(120);
+        continue;
+      }
+      if (top === trigger || trigger.contains(top) || top.contains(trigger)) {
+        return true;
+      }
+      // 被遮挡：先收起残留菜单再试
+      await closeAnyDropdown(true);
+      await sleep(150);
+    }
+
+    // 最后一轮：不再校验，直接允许点击（避免死循环）
+    const r3 = trigger.getBoundingClientRect();
+    return r3.width > 0 && r3.height > 0;
+  }
+
+  function dispatchMouseSequence(el) {
+    ["mousedown", "mouseup", "click"].forEach((type) => {
+      el.dispatchEvent(
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+        })
+      );
+    });
+  }
+
+  // 收起残留菜单：Esc + 点文档空白，并轮询等它真的不可见
+  async function closeAnyDropdown(waitGone) {
+    if (!getOpenDropdownRoots().length) return;
+
+    for (let k = 0; k < 3; k++) {
+      try {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            code: "Escape",
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+          })
+        );
+      } catch (_) {}
+      await sleep(120);
+
+      if (!getOpenDropdownRoots().length) return;
+
+      // Esc 不管用就点页面空白处
+      try {
+        document.body.dispatchEvent(
+          new MouseEvent("mousedown", {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+          })
+        );
+        document.body.click();
+      } catch (_) {}
+      await sleep(120);
+
+      if (!getOpenDropdownRoots().length) return;
+    }
+
+    if (!waitGone) return;
+    // 还在：最多再等 600ms
+    const deadline = Date.now() + 600;
+    while (Date.now() < deadline) {
+      if (!getOpenDropdownRoots().length) return;
+      await sleep(100);
+    }
   }
 
   // 选词填空题 - 点击选项词 → 点击对应的空，再直接填入 value
@@ -1367,7 +2161,8 @@ ${payload}`;
       .filter(Boolean);
 
     for (let i = 0; i < Math.min(answers.length, blanks.length); i++) {
-      const word = String(answers[i]).trim();
+      // 答案可能是数组（同一空位多个可接受词），取第一个，不能用 String() 拼成逗号串
+      const word = pickFillVariant(answers[i]);
       const blank = blanks[i];
 
       // 步骤1: 点击对应的候选词
@@ -1660,7 +2455,8 @@ ${payload}`;
 
     for (let i = 0; i < Math.min(answers.length, question.inputs.length); i++) {
       const input = question.inputs[i];
-      const value = String(answers[i]);
+      // 同一空位的多个可接受答案取第一个
+      const value = pickFillVariant(answers[i]);
 
       // Focus and fill
       input.focus();
