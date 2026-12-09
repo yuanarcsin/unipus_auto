@@ -1099,10 +1099,17 @@ ${payload}`;
         sendLog("info", `正在获取第 ${i + 1} 题的答案...`);
         const answer = await getAIAnswerForQuestion(question);
 
-        if (answer && answer.answer) {
+        if (answer && hasUsableAnswer(answer.answer)) {
           question.answer = answer.answer;
           question.explanation = answer.explanation;
-          await applyAnswerDirectly(question);
+          const applied = await applyAnswerDirectly(question);
+          if (applied === false) {
+            sendLog(
+              "warning",
+              `第 ${i + 1} 题有答案但没能填进去（${question.type || "未知题型"}）`
+            );
+            continue;
+          }
           question.answered = true;
           answeredCount++;
           updateStats();
@@ -1247,30 +1254,215 @@ ${payload}`;
 
   // 直接应用答案（使用AI返回的选择器）
   async function applyAnswerDirectly(question) {
+    // 拖动配对 / 上下连线题：DOM 结构与其它题型完全不同，先单独识别
+    if (document.querySelector(".sortable-list-wrapper, #pc-sequence-view")) {
+      return applySequenceAnswerDirectly(question);
+    }
     // 标准化题型名（模板识别名 → 内部名）
     const qtype = normalizeQuestionType(question.type);
     switch (qtype) {
       case "single":
-        await applySingleAnswerDirectly(question);
-        break;
+        return applySingleAnswerDirectly(question);
       case "multiple":
-        await applyMultipleAnswerDirectly(question);
-        break;
+        return applyMultipleAnswerDirectly(question);
       case "fill":
       case "translation":
       case "rewrite_sentence":
       case "grammar_fill":
-        await applyFillAnswerDirectly(question);
-        break;
+        return applyFillAnswerDirectly(question);
       case "banked_cloze":
-        await applyBankedClozeAnswer(question);
-        break;
+        return applyBankedClozeAnswer(question);
       case "dropdown_select":
-        await applyDropdownSelectAnswer(question);
-        break;
+        return applyDropdownSelectAnswer(question);
     }
+    // 没有对应处理器：明确返回 false，别当成功
+    return false;
   }
 
+  // 判断答案是否真的有内容：[] / [""] / "<p></p>" 都算空
+  function hasUsableAnswer(raw) {
+    if (raw == null) return false;
+    const list = Array.isArray(raw) ? raw.flat(4) : [raw];
+    return list.some((v) => {
+      if (v == null) return false;
+      const s = String(v)
+        .replace(/<[^>]*>/g, "")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&")
+        .trim();
+      return s.length > 0;
+    });
+  }
+
+  // ===== 拖动配对 / 上下连线题（.sortable-list-wrapper） =====
+  function readSequenceState() {
+    const wrap = document.querySelector(".sortable-list-wrapper");
+    if (!wrap) return null;
+    const kids = Array.from(wrap.children);
+    const words = kids.filter((n) => (n.className || "").includes("sortable-list-question-no"));
+    const replies = kids.filter((n) =>
+      (n.className || "").includes("sequence-reply-view-item-text")
+    );
+    const letterOf = (n) => {
+      const span = n.querySelector("span");
+      const s = ((span && span.textContent) || "").trim();
+      const m = s.match(/^([A-Za-z])\s*[.．、]/);
+      return m ? m[1].toUpperCase() : "";
+    };
+    return { wrap, words, replies, letters: replies.map(letterOf) };
+  }
+
+  function targetLettersOf(raw) {
+    const list = Array.isArray(raw) ? raw.flat(4) : [raw];
+    return list
+      .map((v) => String(v == null ? "" : v).trim().toUpperCase())
+      .filter((v) => /^[A-Z]$/.test(v));
+  }
+
+  // 策略 1：点开一行，看是否弹出选项菜单
+  async function sequenceTryClickMenu(targets) {
+    const want = targets.join("");
+    for (let i = 0; i < targets.length; i++) {
+      const st = readSequenceState();
+      if (!st) return false;
+      if (st.letters[i] === targets[i]) continue;
+      dispatchMouseSequence(st.replies[i]);
+      await sleep(350);
+      const roots = Array.from(
+        document.querySelectorAll(
+          ".ant-dropdown:not(.ant-dropdown-hidden), .ant-select-dropdown:not(.ant-select-dropdown-hidden)"
+        )
+      );
+      let picked = false;
+      for (const root of roots) {
+        const items = Array.from(
+          root.querySelectorAll("li, .ant-select-item, .ant-dropdown-menu-item")
+        );
+        const hit = items.find((it) => {
+          const s = (it.textContent || "").trim();
+          const m = s.match(/^([A-Za-z])\s*[.．、]/);
+          return m && m[1].toUpperCase() === targets[i];
+        });
+        if (hit) {
+          hit.click();
+          picked = true;
+          await sleep(250);
+          break;
+        }
+      }
+      if (!picked) {
+        document.body.click();
+        await sleep(120);
+      }
+    }
+    const after = readSequenceState();
+    if (after && after.letters.join("") === want) {
+      sendLog("success", "配对题：通过选项菜单完成");
+      return true;
+    }
+    return false;
+  }
+
+  // 策略 2：鼠标拖拽（mousedown → mousemove → mouseup）
+  async function sequenceTryDrag(targets) {
+    const want = targets.join("");
+    for (let i = 0; i < targets.length; i++) {
+      const st = readSequenceState();
+      if (!st) return false;
+      if (st.letters[i] === targets[i]) continue;
+      const srcIdx = st.letters.indexOf(targets[i]);
+      if (srcIdx < 0) return false;
+      const src = st.replies[srcIdx];
+      const dst = st.replies[i];
+      const a = src.getBoundingClientRect();
+      const b = dst.getBoundingClientRect();
+      const ax = a.left + 10;
+      const ay = a.top + a.height / 2;
+      const bx = b.left + 10;
+      const by = b.top + b.height / 2;
+      src.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, clientX: ax, clientY: ay })
+      );
+      await sleep(120);
+      for (let k = 1; k <= 8; k++) {
+        document.dispatchEvent(
+          new MouseEvent("mousemove", {
+            bubbles: true,
+            clientX: ax + ((bx - ax) * k) / 8,
+            clientY: ay + ((by - ay) * k) / 8,
+          })
+        );
+        await sleep(40);
+      }
+      document.dispatchEvent(
+        new MouseEvent("mouseup", { bubbles: true, clientX: bx, clientY: by })
+      );
+      await sleep(250);
+    }
+    const after = readSequenceState();
+    if (after && after.letters.join("") === want) {
+      sendLog("success", "配对题：通过拖拽完成");
+      return true;
+    }
+    return false;
+  }
+
+  // 策略 3：直接重排 DOM（平台只按节点顺序取答案时有效）
+  async function sequenceTryReorder(targets) {
+    const want = targets.join("");
+    for (let round = 0; round < 3; round++) {
+      const st = readSequenceState();
+      if (!st) return false;
+      if (st.letters.join("") === want) return true;
+      for (let i = 0; i < st.replies.length; i++) {
+        if (st.letters[i] === targets[i]) continue;
+        let j = -1;
+        for (let k = i + 1; k < st.letters.length; k++) {
+          if (st.letters[k] === targets[i]) { j = k; break; }
+        }
+        if (j < 0) break;
+        const a = st.replies[i];
+        const b = st.replies[j];
+        const mark = document.createComment("swap");
+        a.parentNode.insertBefore(mark, a);
+        b.parentNode.insertBefore(a, b);
+        mark.parentNode.insertBefore(b, mark);
+        mark.remove();
+        await sleep(120);
+      }
+      await sleep(300);
+      const after = readSequenceState();
+      if (after && after.letters.join("") === want) {
+        sendLog("success", "配对题：已按答案重排节点");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function applySequenceAnswerDirectly(question) {
+    const st = readSequenceState();
+    if (!st || st.replies.length === 0) return false;
+    const targets = targetLettersOf(question.answer);
+    if (targets.length !== st.replies.length) {
+      sendLog(
+        "warning",
+        `配对题：答案 ${targets.length} 个，页面 ${st.replies.length} 个，数量对不上`
+      );
+      return false;
+    }
+    const want = targets.join("");
+    if (st.letters.join("") === want) {
+      sendLog("info", "配对题：当前顺序已经正确");
+      return true;
+    }
+    sendLog("info", `配对题：目标 ${want}，当前 ${st.letters.join("")}`);
+    if (await sequenceTryClickMenu(targets)) return true;
+    if (await sequenceTryDrag(targets)) return true;
+    if (await sequenceTryReorder(targets)) return true;
+    sendLog("warning", "配对题：三种方式都没生效，跳过提交");
+    return false;
+  }
   // 题型名标准化
   function normalizeQuestionType(type) {
     const map = {
