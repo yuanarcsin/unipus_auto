@@ -1481,13 +1481,46 @@ ${payload}`;
       return;
     }
 
-    // 每个空填对应答案
+    // 每个空填对应答案（并列答案取第一个候选）
     for (let i = 0; i < inputElements.length; i++) {
-      const val = i < answers.length ? String(answers[i]) : "";
+      const raw = i < answers.length ? answers[i] : "";
+      const val = pickFillVariant(raw);
+      if (val !== String(raw).trim()) {
+        console.log(
+          `[AI答题助手] 第 ${i + 1} 空并列答案取第一项: ${JSON.stringify(raw)} -> "${val}"`
+        );
+      }
       await fillInput(inputElements[i], val);
       await sleep(100);
     }
     console.log(`[AI答题助手] 填空已填写: ${answers.join(', ')}`);
+  }
+  // 同一空位的多个可接受答案，平台用的是数组：["ask for help","seek help"]。
+  // 只认这种结构：数组取第一个非空项。
+  // 不按逗号/斜杠切分字符串 —— 英文句子里的逗号同样会被误当成并列，
+  // 之前那种启发式判断在中英文整句上都会切错。
+  function pickFillVariant(raw) {
+    if (raw == null) return "";
+
+    if (Array.isArray(raw)) {
+      const first = raw.find((x) => x != null && String(x).trim() !== "");
+      return first == null ? "" : stripHtmlText(first);
+    }
+
+    return stripHtmlText(raw);
+  }
+
+  // 答案里可能带 <p>/<br> 等标记，直接写进输入框会出现字面标签
+  function stripHtmlText(raw) {
+    return String(raw == null ? "" : raw)
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/<\/?[a-zA-Z][^>]*>/g, "")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   // 下拉选择题（段落匹配等）：点开 trigger → 从弹出的菜单里按序选
@@ -1936,7 +1969,8 @@ ${payload}`;
       .filter(Boolean);
 
     for (let i = 0; i < Math.min(answers.length, blanks.length); i++) {
-      const word = String(answers[i]).trim();
+      // 答案可能是数组（同一空位多个可接受词），取第一个，不能用 String() 拼成逗号串
+      const word = pickFillVariant(answers[i]);
       const blank = blanks[i];
 
       // 步骤1: 点击对应的候选词
@@ -2229,7 +2263,8 @@ ${payload}`;
 
     for (let i = 0; i < Math.min(answers.length, question.inputs.length); i++) {
       const input = question.inputs[i];
-      const value = String(answers[i]);
+      // 同一空位的多个可接受答案取第一个
+      const value = pickFillVariant(answers[i]);
 
       // Focus and fill
       input.focus();
