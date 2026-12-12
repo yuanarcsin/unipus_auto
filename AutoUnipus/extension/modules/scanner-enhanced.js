@@ -35,8 +35,28 @@
           `[EnhancedScanner] 找到 ${questionElements.length} 个题目容器`
         );
 
+        // 过滤"幽灵题目"：display:none / visibility:hidden / 尺寸为 0 的容器，
+        // 以及被 aria-hidden 标记的容器。它们会占掉题目序号导致答案错位。
+        const visibleElements = Array.from(questionElements).filter((el) => {
+          if (el.getAttribute('aria-hidden') === 'true') return false;
+          const cs = getComputedStyle(el);
+          // 不查 opacity：淡入动画/父级 opacity 会继承成 0，容易误伤正常题目；
+          // display:none 和 visibility:hidden 才是可靠的隐藏信号。
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        });
+        if (visibleElements.length !== questionElements.length) {
+          console.log(`[EnhancedScanner] 过滤了 ${questionElements.length - visibleElements.length} 个不可见题目容器`);
+        }
+
+        // 不再做嵌套去重：U校园模板的 questionContainer 同时匹配
+        // question-common-abs-choice 和 question-common-abs-question-container，
+        // 两者是父子关系，之前的去重会把整道题吃掉，只剩第 1 题。
+        // 可见性过滤已经能挡掉真正的幽灵题目。
+
         // 遍历每个题目
-        questionElements.forEach((element, index) => {
+        visibleElements.forEach((element, index) => {
           const question = this._parseQuestionWithTemplate(
             element,
             index,
@@ -153,6 +173,21 @@
         return null;
       }
 
+      // 过滤"伪题目"：Directions/说明文字所在的容器也会命中 questionContainer，
+      // 但它既没有选项也没有填空框。把它当成题目会占掉题号导致全部错位。
+      const hasOptions = question.options && question.options.length > 0;
+      const hasInputs = question.inputs && question.inputs.length > 0;
+      if (!hasOptions && !hasInputs) {
+        console.log(`[EnhancedScanner] 跳过非题目容器（无选项无填空）:`, question.text.substring(0, 50));
+        return null;
+      }
+      // 题干以 Directions / Instructions 开头的一律不是题目。
+      // 这种容器常把下面所有子题的选项都包进来，"有选项"也不能作为题目依据。
+      if (/^(directions?|instructions?)\s*[:：]/i.test(question.text)) {
+        console.log(`[EnhancedScanner] 跳过说明文字容器:`, question.text.substring(0, 50));
+        return null;
+      }
+
       console.log(
         `[EnhancedScanner] 题目${index + 1} [${questionType}]:`,
         question.text.substring(0, 30) + "...",
@@ -169,8 +204,22 @@
     _parseOptions(container, typeSelectors, template) {
       const options = [];
 
-      // 直接查找所有 input 元素
-      const inputs = container.querySelectorAll(typeSelectors.optionInput);
+      // 直接查找所有 input 元素；过滤隐藏选项，否则隐藏项会占掉
+      // 一个字母位（A/B/C…），导致答案和可见选项错位。
+      const allInputs = Array.from(container.querySelectorAll(typeSelectors.optionInput));
+      const inputs = allInputs.filter((el) => {
+        if (el.getAttribute('aria-hidden') === 'true') return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        // 有些站点用 display 显示自定义样式，原生 input 被缩成 0；
+        // 这种情况要检查它的可见 label / 父级包装是否有尺寸。
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+        const label = el.closest('label') || el.parentElement;
+        if (!label) return false;
+        const lr = label.getBoundingClientRect();
+        return lr.width > 0 && lr.height > 0;
+      });
       inputs.forEach((input, idx) => {
         // 查找关联的 label 文本
         let labelEl = null;
@@ -215,7 +264,49 @@
      */
     _parseInputs(container, typeSelectors) {
       const inputs = [];
-      const inputElements = container.querySelectorAll(typeSelectors.inputs);
+      let inputElements = [];
+
+      // 模板里写的 input[type='text'] 只能匹配显式带 type 属性的 input。
+      // U校园新版页面的空位常是 <input> 不带 type，或者是 contenteditable。
+      // 所以这里用通用选择器兜底，按 DOM 顺序合并去重。
+      try {
+        inputElements = Array.from(container.querySelectorAll(typeSelectors.inputs || ''));
+      } catch (e) {
+        console.warn('[EnhancedScanner] 模板 inputs 选择器无效:', typeSelectors?.inputs, e);
+      }
+
+      const genericSelector = [
+        'input[type="text"]',
+        'input:not([type])',
+        'input[type="number"]',
+        'textarea',
+        '[contenteditable="true"]',
+      ].join(', ');
+      const seen = new Set(inputElements);
+      try {
+        container.querySelectorAll(genericSelector).forEach((el) => {
+          if (!seen.has(el)) {
+            seen.add(el);
+            inputElements.push(el);
+          }
+        });
+      } catch (e) { /* 通用选择器一定合法，理论上不会到这里 */ }
+
+      // 关键：过滤隐藏的 input。U校园会在空位旁放一个隐藏 input
+      // （type=hidden 或 width/height 为 0）。它一旦混进列表就会占掉
+      // 第 0 位，导致所有答案整体右移一格、最后一个空没答案可填。
+      inputElements = inputElements.filter((el) => {
+        if (!el || el.type === 'hidden') return false;
+        if (el.disabled) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+
+      // querySelectorAll 返回文档顺序，合并后重新按 DOM 顺序排一次
+      inputElements.sort((a, b) => {
+        const pos = a.compareDocumentPosition(b);
+        return (pos & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
+      });
 
       inputElements.forEach((input) => {
         const selector = this._generateSelector(input);
