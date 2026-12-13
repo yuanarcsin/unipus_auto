@@ -1502,6 +1502,27 @@ ${payload}`;
     return map[type] || type;
   }
 
+  // 选项文本归一化：去掉 "A." / "A、"/"A)" 这类字母前缀，压掉多余空白
+  function normalizeOptionText(text) {
+    return String(text ?? "")
+      .replace(/\s+/g, " ")
+      .replace(/^[A-Za-z]\s*[.．、)）:：]\s*/, "")
+      .trim()
+      .toLowerCase();
+  }
+
+  // 选项文本比对：精确匹配 > 词边界匹配（避免 "go" 命中 "goes"）；
+  // 中文没有词边界，退化成包含匹配。
+  function optionTextMatches(optionText, wantRaw) {
+    const want = normalizeOptionText(wantRaw);
+    const text = normalizeOptionText(optionText);
+    if (!text || !want) return false;
+    if (text === want) return true;
+    if (/[\u4e00-\u9fa5]/.test(want)) return text.includes(want);
+    const escaped = want.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i").test(text);
+  }
+
   // 单选题 - 直接点击对应选项
   async function applySingleAnswerDirectly(question) {
     // 保险：万一这里拿到的是数组（例如多选没走 mergeApiAnswers 的路径），
@@ -1526,11 +1547,9 @@ ${payload}`;
 
     // 回退：按选项文本匹配（答案返文本而不是字母时；单字母不参与，避免误命中）
     if (!/^[A-Za-z]$/.test(answerRaw)) {
-      const wantTxt = answerRaw.replace(/\s+/g, " ").trim().toLowerCase();
-      const byText = (question.options || []).find((o) => {
-        const t = String(o.text || "").replace(/\s+/g, " ").trim().toLowerCase();
-        return t && (t === wantTxt || t.includes(wantTxt) || wantTxt.includes(t));
-      });
+      const byText = (question.options || []).find((o) =>
+        optionTextMatches(o.text, answerRaw)
+      );
       if (byText) {
         return clickOptionElement(byText);
       }
@@ -1643,13 +1662,9 @@ ${payload}`;
 
     for (const option of question.options) {
       const labelHit = answers.includes(String(option.label).toUpperCase());
-      const optText = norm(option.text);
       const textHit =
         answerTexts.length > 0 &&
-        optText &&
-        answerTexts.some(
-          (a) => a === optText || optText.includes(a) || a.includes(optText)
-        );
+        answerTexts.some((answerText) => optionTextMatches(option.text, answerText));
 
       if (!labelHit && !textHit) continue;
 
