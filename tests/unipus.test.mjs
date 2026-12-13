@@ -156,18 +156,62 @@ test('API 返回多个答案时按多选处理，"ABEF" 拆成单个字母', () 
 
   const choice = { type: 'choice', options: [], inputs: [] };
   const blank = { type: 'blank', options: [], inputs: [{}, {}] };
+  // unipus-api 展平后的真实形状：多选是 ["A","B","E","F"] 一整组，
+  // 单选/填空是 ["某个答案"]。这里两种都覆盖。
   internals.mergeApiAnswers(
     [choice, blank],
-    [{ answers: ['A', 'C'] }, { answers: ['word1'] }, { answers: ['word2'] }]
+    [{ answers: ['A', 'B', 'E', 'F'] }, { answers: ['word1'] }, { answers: ['word2'] }]
   );
 
   assert.equal(choice.type, 'multiple');
-  assert.deepEqual(choice.answer, ['A', 'C']);
+  assert.deepEqual([...choice.answer], ['A', 'B', 'E', 'F']);
   assert.deepEqual([...blank.answer], ['word1', 'word2']);
 
   assert.deepEqual([...internals.splitChoiceLetters(['ABEF'])], ['A', 'B', 'E', 'F']);
   assert.deepEqual([...internals.splitChoiceLetters([['A', 'B'], 'C'])], ['A', 'B', 'C']);
   assert.deepEqual([...internals.splitChoiceLetters(['A'])], ['A']);
+  // 小写英文词不能被当成字母串拆开
+  assert.deepEqual([...internals.splitChoiceLetters(['goes'])], ['GOES']);
+});
+
+test('单选答案即使被多包一层数组也能按多选处理', () => {
+  const dom = createWindow('<div></div>');
+  const internals = loadContent(dom.window);
+
+  const choice = { type: 'choice', options: [], inputs: [] };
+  internals.mergeApiAnswers([choice], [{ answers: [['A', 'B']] }]);
+
+  assert.equal(choice.type, 'multiple');
+  assert.deepEqual([...choice.answer], ['A', 'B']);
+});
+
+test('选项中有一个已选中时，其它选项不会被误判为已选中', () => {
+  const dom = createWindow(`
+    <div class="question">
+      <div class="option" id="o1"><input type="radio" name="q" checked> A. one</div>
+      <div class="option" id="o2"><input type="radio" name="q"> B. two</div>
+    </div>
+  `);
+  const internals = loadContent(dom.window);
+  const doc = dom.window.document;
+
+  assert.equal(internals.isOptionSelected(doc.getElementById('o1')), true);
+  assert.equal(internals.isOptionSelected(doc.getElementById('o2')), false);
+});
+
+test('祖先带 active 类名不会让整题选项都被当成已选中', () => {
+  const dom = createWindow(`
+    <div class="swiper-slide-active">
+      <div class="question">
+        <div class="option" id="o1">A. one</div>
+        <div class="option" id="o2">B. two</div>
+      </div>
+    </div>
+  `);
+  const internals = loadContent(dom.window);
+  const doc = dom.window.document;
+
+  assert.equal(internals.isOptionSelected(doc.getElementById('o1')), false);
 });
 
 test('填空答案会剥离 HTML、并列答案取首项，空答案不写空串', () => {
@@ -219,6 +263,63 @@ test('contenteditable 空位用 textContent 写入', async () => {
   await internals.fillInput(editor, 'hello world');
 
   assert.equal(editor.textContent, 'hello world');
+});
+
+test('值被页面框架重置时 fillInput 返回失败，不把空题标成已完成', async () => {
+  const dom = createWindow('<input id="rewritten">');
+  const internals = loadContent(dom.window);
+  const input = dom.window.document.getElementById('rewritten');
+
+  // 模拟受控组件：任何 input 事件都把值清空
+  input.addEventListener('input', () => {
+    input.value = '';
+  });
+
+  assert.equal(await internals.fillInput(input, 'hello'), false);
+  assert.equal(await internals.fillInput(input, 'hello'), false);
+
+  const question = {
+    type: 'blank',
+    answer: ['hello'],
+    inputs: [{ element: input }],
+  };
+  assert.equal(await internals.applyFillAnswerDirectly(question), false);
+});
+
+test('自定义样式的隐藏 radio 只要 label 可见就算选项', () => {
+  const dom = createWindow(`
+    <div class="question-common-abs-question-container" id="q1">
+      <div class="question-abs-material-single-choice">
+        <div class="single-choice">
+          <div class="ques-title">1. Pick one.</div>
+          <label><input type="radio" name="q" style="display:none"> A. alpha</label>
+          <label><input type="radio" name="q" style="display:none"> B. beta</label>
+        </div>
+      </div>
+    </div>
+  `);
+  const EnhancedScanner = loadScanner(dom.window);
+  const result = new EnhancedScanner().scanWithTemplate(unipusTemplate);
+
+  assert.equal(result.count, 1);
+  assert.deepEqual([...result.questions[0].options.map((option) => option.label)], ['A', 'B']);
+});
+
+test('翻译/改写/语法填空也会解析空位（不再恒为空）', () => {
+  const dom = createWindow(`
+    <div class="question-common-abs-question-container" id="q1">
+      <div class="question-abs-material-translation">
+        <div class="ques-title">Translate the sentence.</div>
+        <textarea></textarea>
+      </div>
+    </div>
+  `);
+  const EnhancedScanner = loadScanner(dom.window);
+  const result = new EnhancedScanner().scanWithTemplate(unipusTemplate);
+
+  assert.equal(result.count, 1);
+  assert.equal(result.questions[0].type, 'translation');
+  assert.equal(result.questions[0].inputs.length, 1);
 });
 
 test('div.option 只点一次，多选题不会把已选中的选项点回去', async () => {

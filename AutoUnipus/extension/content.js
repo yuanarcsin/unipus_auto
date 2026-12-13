@@ -278,18 +278,23 @@
       if (!api.answers || api.answers.length === 0) return;
 
       switch (mappedType) {
-        case "single":
+        case "single": {
           // 一个题返回多个答案 => 其实是多选题。
           // U校园模板没有 multiple_choice 定义，多选题会被 choice 兜住，
           // 不能只看题型标签，得按答案数量升级，否则只填第一个选项。
-          if (api.answers.length > 1) {
+          const firstAnswer = api.answers[0];
+          const looksMultiple =
+            api.answers.length > 1 ||
+            (Array.isArray(firstAnswer) && firstAnswer.length > 1);
+          if (looksMultiple) {
             q.type = "multiple";
-            q.answer = api.answers;
-            console.log(`[AI答题助手] 按答案数量识别为多选题:`, api.answers);
+            q.answer = splitChoiceLetters(api.answers);
+            console.log(`[AI答题助手] 按答案数量识别为多选题:`, q.answer);
           } else {
-            q.answer = api.answers[0];
+            q.answer = Array.isArray(firstAnswer) ? firstAnswer[0] : firstAnswer;
           }
           break;
+        }
         case "multiple":
           // U校园多选常返回一整串 "ABEF"，这里按字母拆开
           q.answer = splitChoiceLetters(api.answers);
@@ -311,12 +316,12 @@
       }
       const s = String(v == null ? "" : v).trim();
       if (!s) return;
-      if (/^[A-Za-z]{2,}$/.test(s)) {
-        s.toUpperCase()
-          .split("")
-          .forEach((c) => {
-            if (!out.includes(c)) out.push(c);
-          });
+      // 只拆全大写的字母串（"ABEF"）。小写英文词（"goes"）不能拆，
+      // 否则会被拆成 G/O/E/S，静默匹配不到任何选项。
+      if (/^[A-Z]{2,}$/.test(s)) {
+        s.split("").forEach((c) => {
+          if (!out.includes(c)) out.push(c);
+        });
       } else {
         const u = s.toUpperCase();
         if (!out.includes(u)) out.push(u);
@@ -1324,9 +1329,8 @@ ${payload}`;
     const wrap = sequenceWrapperOf(scope);
     if (!wrap) return null;
     const kids = Array.from(wrap.children);
-    const words = kids.filter((n) => (n.className || "").includes("sortable-list-question-no"));
     const replies = kids.filter((n) =>
-      (n.className || "").includes("sequence-reply-view-item-text")
+      String(n.className || "").includes("sequence-reply-view-item-text")
     );
     const letterOf = (n) => {
       const span = n.querySelector("span");
@@ -1334,14 +1338,12 @@ ${payload}`;
       const m = s.match(/^([A-Za-z])\s*[.．、]/);
       return m ? m[1].toUpperCase() : "";
     };
-    return { wrap, words, replies, letters: replies.map(letterOf) };
+    return { wrap, replies, letters: replies.map(letterOf) };
   }
 
   function targetLettersOf(raw) {
-    const list = Array.isArray(raw) ? raw.flat(4) : [raw];
-    return list
-      .map((v) => String(v == null ? "" : v).trim().toUpperCase())
-      .filter((v) => /^[A-Z]$/.test(v));
+    // 与多选共用一套解析：兼容 "ABEF"、["A","B"]、[["A","B"]]
+    return splitChoiceLetters(raw).filter((v) => /^[A-Z]$/.test(v));
   }
 
   // 策略 1：点开一行，看是否弹出选项菜单
@@ -1351,6 +1353,7 @@ ${payload}`;
       const st = readSequenceState(scope);
       if (!st) return false;
       if (st.letters[i] === targets[i]) continue;
+      if (!st.replies[i]) return false;
       dispatchMouseSequence(st.replies[i]);
       await sleep(350);
       const roots = Array.from(
@@ -1399,6 +1402,7 @@ ${payload}`;
       if (srcIdx < 0) return false;
       const src = st.replies[srcIdx];
       const dst = st.replies[i];
+      if (!src || !dst) return false;
       const a = src.getBoundingClientRect();
       const b = dst.getBoundingClientRect();
       const ax = a.left + 10;
@@ -1448,6 +1452,7 @@ ${payload}`;
         if (j < 0) break;
         const a = st.replies[i];
         const b = st.replies[j];
+        if (!a || !b) break;
         const mark = document.createComment("swap");
         a.parentNode.insertBefore(mark, a);
         b.parentNode.insertBefore(a, b);
@@ -1579,18 +1584,36 @@ ${payload}`;
     return ok;
   }
 
-  // 选项是否处于选中态（U校园 .option 用类名标记，不写 aria）
+  // 选项是否处于选中态。
+  // 只看选项「自己」：内部 input 的 checked、自己的类名、自己的 aria 状态。
+  // 不能向上遍历整棵祖先链 —— 祖先上的 querySelector 会返回同组第一个
+  // radio/checkbox，导致「同组只要有一个选中，所有选项都算已选中」；
+  // 祖先也常带 active / selected 之类与选中无关的类名（轮播、折叠面板）。
   function isOptionSelected(el) {
     if (!el) return false;
-    for (let cur = el; cur && cur !== document.body; cur = cur.parentElement) {
+
+    const ownInput =
+      el.tagName === "INPUT"
+        ? el
+        : el.querySelector &&
+          el.querySelector("input[type='radio'], input[type='checkbox']");
+    if (ownInput) return Boolean(ownInput.checked);
+
+    // 类名只认选中语义；active 属于 hover/展开态，只在选项自身才认
+    const selectedClass = /(^|[\s_-])(selected|checked|chosen|isSelected|isChecked)([\s_-]|$)/;
+    const activeClass = /(^|[\s_-])active([\s_-]|$)/;
+
+    // 只向上看两层：选项自身，以及它自己的包装层（.option-wrap 之类）
+    let cur = el;
+    for (let depth = 0; cur && cur !== document.body && depth < 3; depth++) {
       const cls = typeof cur.className === "string" ? cur.className : "";
-      if (/(^|[\s_-])(selected|checked|active|chosen|isSelected|isChecked)([\s_-]|$)/i.test(cls)) {
-        return true;
-      }
-      const aria = cur.getAttribute && cur.getAttribute("aria-checked");
+      if (selectedClass.test(cls)) return true;
+      if (depth === 0 && activeClass.test(cls)) return true;
+      const aria =
+        cur.getAttribute &&
+        (cur.getAttribute("aria-checked") || cur.getAttribute("aria-selected"));
       if (aria === "true") return true;
-      const input = cur.querySelector && cur.querySelector("input[type='radio'], input[type='checkbox']");
-      if (input && input.checked) return true;
+      cur = cur.parentElement;
     }
     return false;
   }
@@ -1743,8 +1766,12 @@ ${payload}`;
           `[AI答题助手] 第 ${i + 1} 空并列答案取第一项: ${JSON.stringify(raw)} -> "${val}"`
         );
       }
-      await fillInput(inputElements[i], val);
-      filled++;
+      // 只有回读校验通过才算填上（框架把值弹回去时不要当成功）
+      if (await fillInput(inputElements[i], val)) {
+        filled++;
+      } else {
+        sendLog("warning", `第 ${i + 1} 空写入后回读不一致，可能被页面框架重置`);
+      }
       await sleep(120);
     }
     console.log(`[AI答题助手] 填空已填写: ${answers.join(', ')}`);
@@ -1794,7 +1821,7 @@ ${payload}`;
 
     if (triggers.length === 0) {
       sendLog("warning", "找不到下拉选择触发器（模板 dropdown_select 未匹配）");
-      return;
+      return false;
     }
 
     let filled = 0;
@@ -1881,6 +1908,8 @@ ${payload}`;
     }
 
     sendLog("info", `下拉选择完成 ${filled}/${total}`);
+    // 一个空都没填上就当失败，别让上层把这道题标成已完成
+    return filled > 0;
   }
 
   function getAnswerTextNode(trigger) {
@@ -2223,13 +2252,16 @@ ${payload}`;
       .map(inp => inp.element || (inp.selector ? safeQuerySelector(inp.selector) : null))
       .filter(Boolean);
 
+    let ok = 0;
     for (let i = 0; i < Math.min(answers.length, blanks.length); i++) {
       // 答案可能是数组（同一空位多个可接受词），取第一个，不能用 String() 拼成逗号串
       const word = pickFillVariant(answers[i]);
       const blank = blanks[i];
 
-      // 步骤1: 点击对应的候选词
-      const allOptionEls = document.querySelectorAll('.option, [class*="option"]');
+      // 步骤1: 点击对应的候选词。词库常常被同一组的多道题共用，
+      // 必须在本题容器内找，否则会点到别的题的候选词。
+      const scope = question.element || document;
+      const allOptionEls = scope.querySelectorAll('.option, [class*="option"]');
       for (const opt of allOptionEls) {
         if (opt.textContent.trim() === word) {
           opt.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
@@ -2249,10 +2281,11 @@ ${payload}`;
       blank.dispatchEvent(new Event('change', { bubbles: true }));
 
       // 步骤3: 直接用 fillInput 填入 value（兼容 React 受控组件）
-      await fillInput(blank, word);
+      if (await fillInput(blank, word)) ok++;
       await sleep(100);
     }
     console.log('[AI答题助手] 选词填空已填入: ' + answers.join(', '));
+    return ok > 0;
   }
 
   // 填写输入框（兼容 React/Vue 受控组件 + U校园 SPA 的"先点击激活"要求）
@@ -2268,9 +2301,10 @@ ${payload}`;
     element.focus();
     await sleep(80);
 
+    // 只有真正可编辑的元素才走 textContent；不能按 tagName === 'DIV' 判断，
+    // 否则任何 div 都会被 textContent 覆盖掉原有内容。
     const isEditable =
-      element.isContentEditable ||
-      element.tagName === 'DIV' ||
+      element.isContentEditable === true ||
       element.getAttribute?.('contenteditable') === 'true';
     const readValue = () => (isEditable ? element.textContent : element.value);
 
@@ -2328,6 +2362,17 @@ ${payload}`;
     // 延迟 blur，避免 blur 校验把刚写进去的值弹回原样
     await sleep(150);
     element.blur();
+    await sleep(50);
+
+    // 回读校验：框架可能在 blur 时又把值改回去
+    const written = String(readValue() ?? "");
+    if (written.trim() !== target.trim()) {
+      console.warn(
+        '[AI答题助手] 写入后回读不一致:',
+        JSON.stringify(written), '应为', JSON.stringify(target)
+      );
+    }
+    return written.trim() === target.trim();
   }
 
   // Stop answering
@@ -2838,6 +2883,7 @@ ${payload}`;
     window.__aiAnswerInternals = {
       mergeApiAnswers,
       splitChoiceLetters,
+      isOptionSelected,
       pickFillVariant,
       stripHtmlText,
       hasUsableAnswer,

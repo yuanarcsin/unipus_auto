@@ -78,6 +78,16 @@
           }
         });
 
+        // 去掉「聚合外层」容器：有些外层元素把子题整个包进来，自己
+        // 既不承载题干也不承载答题元素，只是布局容器。它会被同一题的
+        // 内外两层各扫一次，多出来的那一道会让后面所有答案错位。
+        //
+        // 判定依据是「内容归属」，不是纯粹的 DOM 嵌套：只有当本题的
+        // 选项/空位**全部**落在它内部另一道已解析的题目里时，才认为它
+        // 是聚合外层。真正承载答题元素的外层会保留，所以不会像
+        // 「只保留最内层」那样把整道题吃掉（Issue #3 的教训）。
+        this.questions = this._dropAggregateContainers(this.questions);
+
         console.log(
           `[EnhancedScanner] 扫描完成，解析成功 ${this.questions.length} 道题`
         );
@@ -96,6 +106,50 @@
           error: error.message,
         };
       }
+    }
+
+    /**
+     * 去掉只包住子题的聚合外层容器
+     * @private
+     */
+    _dropAggregateContainers(questions) {
+      const answerElements = questions.map((question) => {
+        const elements = new Set();
+        (question.options || []).forEach((option) => {
+          if (option.element) elements.add(option.element);
+        });
+        (question.inputs || []).forEach((input) => {
+          if (input.element) elements.add(input.element);
+        });
+        return elements;
+      });
+
+      return questions.filter((question, index) => {
+        const mine = answerElements[index];
+        if (!question.element || mine.size === 0) return true;
+
+        const innerIndexes = questions
+          .map((_, other) => other)
+          .filter(
+            (other) =>
+              other !== index &&
+              questions[other].element &&
+              question.element !== questions[other].element &&
+              question.element.contains(questions[other].element)
+          );
+        if (innerIndexes.length === 0) return true;
+
+        const allCovered = Array.from(mine).every((element) =>
+          innerIndexes.some((other) => answerElements[other].has(element))
+        );
+        if (!allCovered) return true;
+
+        console.log(
+          "[EnhancedScanner] 跳过聚合外层容器:",
+          (question.text || "").substring(0, 30)
+        );
+        return false;
+      });
     }
 
     /**
@@ -190,7 +244,16 @@
         // 下拉题的空位是 .user-answer 这类 span，不是 input，
         // 必须关掉通用 input 兜底，否则会把别的输入框塞进空位列表
         question.inputs = this._parseInputs(element, typeSelectors, { genericFallback: false });
-      } else if (questionType === "fill" || questionType === "blank" || questionType === "fill_blank") {
+      } else if (
+        questionType === "fill" ||
+        questionType === "blank" ||
+        questionType === "fill_blank" ||
+        questionType === "translation" ||
+        questionType === "rewrite_sentence" ||
+        questionType === "grammar_fill"
+      ) {
+        // 翻译 / 改写 / 语法填空同样是"空位列表"，之前漏在这条分支外，
+        // 导致这些题型 inputs 恒为空、永远填不进去（还会让答案错位）。
         question.inputs = this._parseInputs(element, typeSelectors);
       }
 
@@ -234,18 +297,25 @@
       // 直接查找所有 input 元素；过滤隐藏选项，否则隐藏项会占掉
       // 一个字母位（A/B/C…），导致答案和可见选项错位。
       const allInputs = Array.from(container.querySelectorAll(typeSelectors.optionInput));
+      const exclude = this._getExcludeSelector(typeSelectors);
       const inputs = allInputs.filter((el) => {
         if (el.getAttribute('aria-hidden') === 'true') return false;
-        const cs = getComputedStyle(el);
-        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-        // 有些站点用 display 显示自定义样式，原生 input 被缩成 0；
-        // 这种情况要检查它的可见 label / 父级包装是否有尺寸。
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) return true;
-        const label = el.closest('label') || el.parentElement;
-        if (!label) return false;
-        const lr = label.getBoundingClientRect();
-        return lr.width > 0 && lr.height > 0;
+        // 笔记 / 答案标记区里的 .option 不算本题选项
+        if (exclude && typeof el.closest === 'function' && el.closest(exclude)) return false;
+
+        // 自定义样式的选择题常把原生 radio 隐藏起来，只显示 label。
+        // 所以「input 本身不可见」不等于「选项不可见」：只要 input 自己
+        // 或它的 label/包装可见，这个选项就要保留。
+        const isVisible = (node) => {
+          if (!node) return false;
+          const cs = getComputedStyle(node);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        if (isVisible(el)) return true;
+        const wrapper = el.closest('label') || el.parentElement;
+        return isVisible(wrapper);
       });
       inputs.forEach((input, idx) => {
         // 查找关联的 label 文本
@@ -328,7 +398,18 @@
         return 0;
       });
 
-      for (const el of unique) {
+      // 下拉题的空位是两个 selector 同时命中的父子节点
+      // （.ant-dropdown-trigger 里套 .user-answer），只保留最外层那一个，
+      // 否则一个空位会被算成两个，答案整体错位。
+      const visibleCandidates = unique.filter((el) => {
+        const isFormField =
+          String(el.tagName || "").toUpperCase() === "INPUT" ||
+          String(el.tagName || "").toUpperCase() === "TEXTAREA";
+        if (isFormField) return true;
+        return !unique.some((other) => other !== el && el.contains && el.contains(other));
+      });
+
+      for (const el of visibleCandidates) {
         if (el.disabled || el.readOnly) continue;
         if (exclude && typeof el.closest === "function" && el.closest(exclude)) continue;
 

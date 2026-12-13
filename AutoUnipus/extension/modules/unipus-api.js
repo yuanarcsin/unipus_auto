@@ -545,7 +545,12 @@
     const flat = [];
     for (const item of parsed) {
       for (const ans of item.answers) {
-        flat.push({ answers: [ans], id: flat.length });
+        // 多选答案本身是数组（["A","B","E","F"]），要保持整组：
+        // 再包一层 [ans] 会让下游按"这题只有 1 个答案"处理，多选退化成单选。
+        flat.push({
+          answers: Array.isArray(ans) ? ans.slice() : [ans],
+          id: flat.length,
+        });
       }
     }
     return flat.length > 0 ? flat : parsed;

@@ -18,7 +18,7 @@
         "container": "[class*='dropdown-selection']",
         "title": "[class*='question-basic'], [class*='material'] p, [class*='title']",
         "inputs": ".fe-scoop .ant-dropdown-trigger, .fe-scoop .user-answer, [class*='scoop-select-wrapper'] .user-answer",
-        "clickTarget": "ant-dropdown-trigger"
+        "clickTarget": ".ant-dropdown-trigger"
       },
       "banked_cloze": {
         "detect": ".question-abs-material-banked-cloze",
