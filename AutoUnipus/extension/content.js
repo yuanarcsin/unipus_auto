@@ -283,9 +283,25 @@
           // U校园模板没有 multiple_choice 定义，多选题会被 choice 兜住，
           // 不能只看题型标签，得按答案数量升级，否则只填第一个选项。
           const firstAnswer = api.answers[0];
+          // "ABEF" 这种整串也当多选：要求每个字母都能对应到一个选项，
+          // 避免把 TRUE / FALSE 这类文本答案拆开。
+          const firstText = typeof firstAnswer === "string" ? firstAnswer.trim() : "";
+          const allLettersAreOptions =
+            /^[A-Z]{2,}$/.test(firstText) &&
+            Array.isArray(q.options) &&
+            q.options.length > 1 &&
+            firstText.length <= q.options.length &&
+            firstText
+              .split("")
+              .every((letter) =>
+                q.options.some(
+                  (option) => String(option.label).toUpperCase() === letter
+                )
+              );
           const looksMultiple =
             api.answers.length > 1 ||
-            (Array.isArray(firstAnswer) && firstAnswer.length > 1);
+            (Array.isArray(firstAnswer) && firstAnswer.length > 1) ||
+            allLettersAreOptions;
           if (looksMultiple) {
             q.type = "multiple";
             q.answer = splitChoiceLetters(api.answers);
@@ -1597,18 +1613,20 @@ ${payload}`;
         ? el
         : el.querySelector &&
           el.querySelector("input[type='radio'], input[type='checkbox']");
-    if (ownInput) return Boolean(ownInput.checked);
+    // 有原生 input 且已勾选就直接成立；没勾选还要继续看类名 ——
+    // 有些站点把 input 当装饰，真正状态标在 .option 的类名上。
+    if (ownInput && ownInput.checked) return true;
 
     // 类名只认选中语义；active 属于 hover/展开态，只在选项自身才认
-    const selectedClass = /(^|[\s_-])(selected|checked|chosen|isSelected|isChecked)([\s_-]|$)/;
-    const activeClass = /(^|[\s_-])active([\s_-]|$)/;
+    const selectedClass = /(^|[\s_-])(selected|checked|chosen|isSelected|isChecked)([\s_-]|$)/i;
+    const activeClass = /(^|[\s_-])active([\s_-]|$)/i;
 
     // 只向上看两层：选项自身，以及它自己的包装层（.option-wrap 之类）
     let cur = el;
     for (let depth = 0; cur && cur !== document.body && depth < 3; depth++) {
       const cls = typeof cur.className === "string" ? cur.className : "";
       if (selectedClass.test(cls)) return true;
-      if (depth === 0 && activeClass.test(cls)) return true;
+      if (depth <= 1 && activeClass.test(cls)) return true;
       const aria =
         cur.getAttribute &&
         (cur.getAttribute("aria-checked") || cur.getAttribute("aria-selected"));
@@ -1679,6 +1697,7 @@ ${payload}`;
     console.log(`[AI答题助手] 多选答案:`, answers);
 
     let ok = 0;
+    let matched = 0;
     const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
     // 只有长度 > 1 的答案才参与文本匹配，否则单字母 "a" 会命中所有含 a 的选项
     const answerTexts = answers.map(norm).filter((a) => a.length > 1);
@@ -1690,6 +1709,7 @@ ${payload}`;
         answerTexts.some((answerText) => optionTextMatches(option.text, answerText));
 
       if (!labelHit && !textHit) continue;
+      matched++;
 
       // SPA 重渲染后缓存节点会失效：先校验，再用 selector 现查
       let element = option.element;
@@ -1714,7 +1734,8 @@ ${payload}`;
       await sleep(200);
     }
     console.log(`[AI答题助手] 多选完成 ${ok}/${answers.length}`);
-    return ok > 0;
+    // 命中的选项要全部点中才算成功；只点中一部分会被上层当成已完成
+    return matched > 0 && ok === matched;
   }
 
   // 填空题 - 填写答案（每个空填对应的答案）
@@ -1766,7 +1787,7 @@ ${payload}`;
           `[AI答题助手] 第 ${i + 1} 空并列答案取第一项: ${JSON.stringify(raw)} -> "${val}"`
         );
       }
-      // 只有回读校验通过才算填上（框架把值弹回去时不要当成功）
+    // 只有回读校验通过才算填上（框架把值弹回去时不要当成功）
       if (await fillInput(inputElements[i], val)) {
         filled++;
       } else {
@@ -2256,12 +2277,18 @@ ${payload}`;
     for (let i = 0; i < Math.min(answers.length, blanks.length); i++) {
       // 答案可能是数组（同一空位多个可接受词），取第一个，不能用 String() 拼成逗号串
       const word = pickFillVariant(answers[i]);
+      if (!word) continue; // 没答案就不要写空串，否则回读 "" === "" 会被当成功
       const blank = blanks[i];
 
       // 步骤1: 点击对应的候选词。词库常常被同一组的多道题共用，
       // 必须在本题容器内找，否则会点到别的题的候选词。
-      const scope = question.element || document;
-      const allOptionEls = scope.querySelectorAll('.option, [class*="option"]');
+      // 有些页面把词库渲染在题目容器之外，本题容器内找不到时再退回全页。
+      const scoped = question.element
+        ? question.element.querySelectorAll('.option, [class*="option"]')
+        : [];
+      const allOptionEls = scoped.length
+        ? scoped
+        : document.querySelectorAll('.option, [class*="option"]');
       for (const opt of allOptionEls) {
         if (opt.textContent.trim() === word) {
           opt.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
@@ -2292,6 +2319,19 @@ ${payload}`;
   async function fillInput(element, value) {
     const target = String(value ?? '');
 
+    // 只有真正可编辑的元素才走 textContent；不能按 tagName === 'DIV' 判断，
+    // 否则任何 div 都会被 textContent 覆盖掉原有内容。
+    const isEditable =
+      element.isContentEditable === true ||
+      element.getAttribute?.('contenteditable') === 'true';
+    const tagName = String(element.tagName || "").toUpperCase();
+    if (!isEditable && tagName !== 'INPUT' && tagName !== 'TEXTAREA') {
+      // 既不是表单控件也不可编辑，写不进任何东西（调用 value setter 会抛
+      // Illegal invocation），直接按失败处理。
+      sendLog("warning", `跳过不支持写入的空位: ${tagName || "未知元素"}`);
+      return false;
+    }
+
     // U校园模板标记了 needClickWrapper:true：空位要先点击激活，
     // 框架的 v-model / onChange 才会挂上。选词填空路径本来就有点击，
     // 普通填空之前漏了这一步。
@@ -2301,11 +2341,6 @@ ${payload}`;
     element.focus();
     await sleep(80);
 
-    // 只有真正可编辑的元素才走 textContent；不能按 tagName === 'DIV' 判断，
-    // 否则任何 div 都会被 textContent 覆盖掉原有内容。
-    const isEditable =
-      element.isContentEditable === true ||
-      element.getAttribute?.('contenteditable') === 'true';
     const readValue = () => (isEditable ? element.textContent : element.value);
 
     const setNative = (v) => {
@@ -2366,13 +2401,18 @@ ${payload}`;
 
     // 回读校验：框架可能在 blur 时又把值改回去
     const written = String(readValue() ?? "");
-    if (written.trim() !== target.trim()) {
+    // 比较时忽略大小写与连续空白：有些站点会自动大写、压缩空格，
+    // 值其实写对了，不能因此判成失败并让上层跳过这道题。
+    const normalize = (value) =>
+      String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+    const same = normalize(written) === normalize(target);
+    if (!same) {
       console.warn(
         '[AI答题助手] 写入后回读不一致:',
         JSON.stringify(written), '应为', JSON.stringify(target)
       );
     }
-    return written.trim() === target.trim();
+    return same;
   }
 
   // Stop answering

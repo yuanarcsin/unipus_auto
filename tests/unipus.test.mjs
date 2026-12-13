@@ -286,6 +286,20 @@ test('值被页面框架重置时 fillInput 返回失败，不把空题标成已
   assert.equal(await internals.applyFillAnswerDirectly(question), false);
 });
 
+test('站点自动大写时 fillInput 仍算写入成功', async () => {
+  const dom = createWindow('<input id="up">');
+  const internals = loadContent(dom.window);
+  const input = dom.window.document.getElementById('up');
+
+  // 模拟 U校园 这类会在 input 事件里改写值（自动大写）的受控组件
+  input.addEventListener('input', () => {
+    input.value = input.value.toUpperCase();
+  });
+
+  assert.equal(await internals.fillInput(input, 'hello'), true);
+  assert.equal(input.value, 'HELLO');
+});
+
 test('自定义样式的隐藏 radio 只要 label 可见就算选项', () => {
   const dom = createWindow(`
     <div class="question-common-abs-question-container" id="q1">
@@ -303,6 +317,40 @@ test('自定义样式的隐藏 radio 只要 label 可见就算选项', () => {
 
   assert.equal(result.count, 1);
   assert.deepEqual([...result.questions[0].options.map((option) => option.label)], ['A', 'B']);
+  // 外层聚合容器被丢弃时，题干要跟着带到保留的那道题上
+  assert.match(result.questions[0].text, /Pick one/);
+});
+
+test('单选答案返回整串 "ABEF" 时升级为多选，TRUE 这类文本答案不拆', () => {
+  const dom = createWindow('<div></div>');
+  const internals = loadContent(dom.window);
+  const options = ['A', 'B', 'C', 'D', 'E', 'F'].map((label) => ({ label, text: label }));
+
+  const packed = { type: 'choice', options, inputs: [] };
+  internals.mergeApiAnswers([packed], [{ answers: ['ABEF'] }]);
+  assert.equal(packed.type, 'multiple');
+  assert.deepEqual([...packed.answer], ['A', 'B', 'E', 'F']);
+
+  const trueFalse = {
+    type: 'choice',
+    options: ['A', 'B', 'C', 'D'].map((label) => ({ label, text: label })),
+    inputs: [],
+  };
+  internals.mergeApiAnswers([trueFalse], [{ answers: ['TRUE'] }]);
+  assert.equal(trueFalse.type, 'choice');
+  assert.equal(trueFalse.answer, 'TRUE');
+});
+
+test('选项里的装饰性 radio 未同步时，类名标记的选中态仍然算选中', () => {
+  const dom = createWindow(`
+    <div class="option selected" id="o1"><input type="radio"> A. one</div>
+    <div class="option" id="o2"><input type="radio"> B. two</div>
+  `);
+  const internals = loadContent(dom.window);
+  const doc = dom.window.document;
+
+  assert.equal(internals.isOptionSelected(doc.getElementById('o1')), true);
+  assert.equal(internals.isOptionSelected(doc.getElementById('o2')), false);
 });
 
 test('翻译/改写/语法填空也会解析空位（不再恒为空）', () => {

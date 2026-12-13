@@ -124,9 +124,11 @@
         return elements;
       });
 
-      return questions.filter((question, index) => {
+      const dropped = new Set();
+
+      questions.forEach((question, index) => {
         const mine = answerElements[index];
-        if (!question.element || mine.size === 0) return true;
+        if (!question.element || mine.size === 0) return;
 
         const innerIndexes = questions
           .map((_, other) => other)
@@ -137,19 +139,27 @@
               question.element !== questions[other].element &&
               question.element.contains(questions[other].element)
           );
-        if (innerIndexes.length === 0) return true;
+        if (innerIndexes.length === 0) return;
 
         const allCovered = Array.from(mine).every((element) =>
           innerIndexes.some((other) => answerElements[other].has(element))
         );
-        if (!allCovered) return true;
+        if (!allCovered) return;
 
+        // 题干一般挂在外层容器上，保留内部题时要把题干带过去，
+        // 否则 AI 兜底的 prompt 里题目文本会变成空串。
+        const kept = questions[innerIndexes[0]];
+        if (kept && !kept.text && question.text) {
+          kept.text = question.text;
+        }
         console.log(
           "[EnhancedScanner] 跳过聚合外层容器:",
           (question.text || "").substring(0, 30)
         );
-        return false;
+        dropped.add(index);
       });
+
+      return questions.filter((_, index) => !dropped.has(index));
     }
 
     /**
@@ -398,14 +408,34 @@
         return 0;
       });
 
-      // 下拉题的空位是两个 selector 同时命中的父子节点
-      // （.ant-dropdown-trigger 里套 .user-answer），只保留最外层那一个，
-      // 否则一个空位会被算成两个，答案整体错位。
+      // 下拉题的空位常被两个 selector 同时命中父子节点
+      // （.ant-dropdown-trigger 里套 .user-answer，或反过来），
+      // 一个空位会算成两个、答案整体错位。
+      // 优先认模板声明的 clickTarget（真正的点击目标），其次只保留外层。
+      const preferredSelector =
+        typeof typeSelectors.clickTarget === "string" &&
+        /^[.#\[]/.test(typeSelectors.clickTarget)
+          ? typeSelectors.clickTarget
+          : null;
+      const matchesPreferred = (el) => {
+        if (!preferredSelector || typeof el.matches !== "function") return false;
+        try {
+          return el.matches(preferredSelector);
+        } catch (e) {
+          return false;
+        }
+      };
+
       const visibleCandidates = unique.filter((el) => {
         const isFormField =
           String(el.tagName || "").toUpperCase() === "INPUT" ||
           String(el.tagName || "").toUpperCase() === "TEXTAREA";
         if (isFormField) return true;
+        if (matchesPreferred(el)) return true;
+        // 被真正的点击目标包住的外层（.user-answer 包 .ant-dropdown-trigger）
+        if (unique.some((other) => other !== el && matchesPreferred(other) && el.contains(other))) {
+          return false;
+        }
         return !unique.some((other) => other !== el && el.contains && el.contains(other));
       });
 
