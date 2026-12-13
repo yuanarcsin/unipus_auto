@@ -10,6 +10,8 @@
 - **站点模板** — 预设常见平台的 DOM 结构，秒级完成题目识别
 - **自定义模型** — 兼容所有 OpenAI 格式的 API 服务
 - **题库缓存** — 已答题目自动缓存，复用无需重复请求
+- **题型覆盖** — 填空（含无 `type` 的 `input` 与 `contenteditable`）、单选、多选、选词填空、下拉选择，以及拖动配对题
+- **填入稳定** — 过滤隐藏空位与 Directions/Instructions 说明容器，写入后回读校验，避免「答案整体错位一格」与「多选点了两次又被取消」
 
 ## 支持的平台
 
@@ -128,6 +130,20 @@ extension/
 │   └── welearn.json
 └── icons/
 ```
+
+## 开发与测试
+
+扩展逻辑用 Node 自带的测试运行器做回归，浏览器 DOM 由 jsdom 模拟，不需要真的打开浏览器：
+
+```bash
+npm install   # 只安装开发依赖（jsdom）
+npm test      # 运行 tests/ 下的全部用例
+```
+
+- `tests/unipus.test.mjs` — U校园：模板选择器是否合法、扫描器是否跳过隐藏容器与 Directions 说明容器、填空空位是否按 DOM 顺序收集且不混入隐藏 `input` / 笔记搜索框、多选答案拆分与「每个选项只点一次」、单选按选项文本兜底、配对题是否只处理本题容器。
+- `tests/welearn.test.mjs` — WE Learn：模板匹配、后台代理、参考文本题不自动填答。
+
+页面侧的最小 DOM 夹具写在测试文件里。`content.js` 末尾的 `window.__aiAnswerInternals` 只给测试用，内容脚本运行在隔离世界，页面本身取不到它。
 
 ## 常见问题
 

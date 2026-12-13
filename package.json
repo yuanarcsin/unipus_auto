@@ -1,0 +1,11 @@
+{
+  "name": "unipus-auto",
+  "private": true,
+  "description": "U校园 / WE Learn 自动答题辅助：浏览器扩展 + 依赖脚本",
+  "scripts": {
+    "test": "node --test \"tests/**/*.test.mjs\""
+  },
+  "devDependencies": {
+    "jsdom": "^31.2.0"
+  }
+}

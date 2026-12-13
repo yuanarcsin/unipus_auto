@@ -2,6 +2,11 @@
 account.json
 .claude/
 
+# Node（只用于 tests/ 的 jsdom 依赖）
+# 不提交 lockfile：里面是各人本地 npm 镜像的解析地址
+node_modules/
+package-lock.json
+
 # Python
 __pycache__/
 *.pyc

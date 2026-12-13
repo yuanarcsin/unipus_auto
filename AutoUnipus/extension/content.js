@@ -2832,6 +2832,25 @@ ${payload}`;
   // Initialize
   console.log("AI自动答题助手已加载");
 
+  // 测试钩子：导出回归测试要用的函数（tests/ 目录）。
+  // 内容脚本运行在隔离世界，这里的挂载对页面不可见，也不改变任何线上行为。
+  if (typeof window !== "undefined") {
+    window.__aiAnswerInternals = {
+      mergeApiAnswers,
+      splitChoiceLetters,
+      pickFillVariant,
+      stripHtmlText,
+      hasUsableAnswer,
+      normalizeQuestionType,
+      clickElement,
+      fillInput,
+      applyAnswerDirectly,
+      applySingleAnswerDirectly,
+      applyMultipleAnswerDirectly,
+      applyFillAnswerDirectly,
+    };
+  }
+
   // 初始化模板系统
   if (window.templateManager) {
     window.templateManager
