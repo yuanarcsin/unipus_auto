@@ -269,7 +269,16 @@
 
       switch (mappedType) {
         case "single":
-          q.answer = api.answers[0];
+          // 一个题返回多个答案 => 其实是多选题。
+          // U校园模板没有 multiple_choice 定义，多选题会被 choice 兜住，
+          // 不能只看题型标签，得按答案数量升级，否则只填第一个选项。
+          if (api.answers.length > 1) {
+            q.type = "multiple";
+            q.answer = api.answers;
+            console.log(`[AI答题助手] 按答案数量识别为多选题:`, api.answers);
+          } else {
+            q.answer = api.answers[0];
+          }
           break;
         case "multiple":
           q.answer = api.answers;
@@ -1248,7 +1257,11 @@ ${payload}`;
 
   // 单选题 - 直接点击对应选项
   async function applySingleAnswerDirectly(question) {
-    const answerRaw = String(question.answer).trim();
+    // 保险：万一这里拿到的是数组（例如多选没走 mergeApiAnswers 的路径），
+    // 只取第一个，避免 String(["A","B"]) 变成 "A,B" 匹配失败。
+    let raw = question.answer;
+    if (Array.isArray(raw)) raw = raw[0];
+    const answerRaw = String(raw ?? "").trim();
     const answerUpper = answerRaw.toUpperCase();
 
     // 尝试按字母匹配
@@ -1266,18 +1279,22 @@ ${payload}`;
       return;
     }
 
+    sendLog("warning", `单选答案 ${answerRaw} 未匹配到任何选项`);
   }
 
   async function clickOptionElement(option) {
     let element = option.element;
-    if (!element && option.selector) {
-      element = safeQuerySelector(option.selector);
+    // SPA 重渲染后缓存节点会失效，和填空题一样要现查
+    if (!element || !document.contains(element)) {
+      element = option.selector ? safeQuerySelector(option.selector) : null;
     }
     if (element) {
       await clickElement(element);
       console.log(`[AI答题助手] 单选已点击: ${option.label}`);
+      sendLog("info", `已点击选项 ${option.label}`);
     } else {
       console.warn(`[AI答题助手] 找不到选项元素: ${option.label}, selector: ${option.selector}`);
+      sendLog("warning", `找不到选项元素 ${option.label}`);
     }
   }
 
@@ -1305,14 +1322,19 @@ ${payload}`;
           element = safeQuerySelector(option.selector);
         }
 
+        if (!element || !document.contains(element)) {
+          element = option.selector ? safeQuerySelector(option.selector) : null;
+        }
         if (element) {
           await clickElement(element);
           console.log(`[AI答题助手] 多选已点击: ${option.label}`);
+          sendLog("info", `已点击选项 ${option.label}`);
           await sleep(200);
         } else {
           console.warn(
             `[AI答题助手] 找不到选项元素: ${option.label}, selector: ${option.selector}`
           );
+          sendLog("warning", `找不到选项元素 ${option.label}`);
         }
       }
     }
@@ -1327,31 +1349,41 @@ ${payload}`;
       answers = [answers];
     }
 
-    // 解析输入框列表
+    // 解析输入框列表。
+    // 注意：U校园是 SPA，扫描与填写之间页面可能局部重渲染，
+    // 扫描时缓存的 element 会变成 detached 节点。这里必须检查
+    // document.contains，失效就按 selector 现场重查。
     const inputElements = [];
-    for (const inputInfo of question.inputs) {
+    for (const inputInfo of question.inputs || []) {
       let element = inputInfo.element;
-      if (!element && inputInfo.selector) {
-        element = safeQuerySelector(inputInfo.selector);
+      if (!element || !document.contains(element)) {
+        element = inputInfo.selector ? safeQuerySelector(inputInfo.selector) : null;
       }
-      if (element) {
-        inputElements.push(element);
-      }
-    }
-
-    if (inputElements.length === 0 && question.inputs?.length > 0) {
+      if (!element || !document.contains(element)) continue;
+      // 双重保险：再滤一次不可见 input，避免隐藏元素占位导致答案错位
+      if (element.type === 'hidden' || element.disabled) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      inputElements.push(element);
     }
 
     if (inputElements.length === 0) {
       console.warn(`[AI答题助手] 找不到填空题输入框`);
+      sendLog("warning", "找不到可见的填空题输入框");
       return;
+    }
+
+    if (inputElements.length !== answers.length) {
+      sendLog("warning",
+        `空位数(${inputElements.length})与答案数(${answers.length})不一致，请检查页面空位`);
     }
 
     // 每个空填对应答案
     for (let i = 0; i < inputElements.length; i++) {
-      const val = i < answers.length ? String(answers[i]) : "";
+      const val = i < answers.length ? String(answers[i] ?? '') : '';
+      if (!val) continue; // 没答案就别写空串，避免把已有内容清掉
       await fillInput(inputElements[i], val);
-      await sleep(100);
+      await sleep(120);
     }
     console.log(`[AI答题助手] 填空已填写: ${answers.join(', ')}`);
   }
@@ -1397,35 +1429,78 @@ ${payload}`;
     console.log('[AI答题助手] 选词填空已填入: ' + answers.join(', '));
   }
 
-  // 填写输入框（兼容 React/Vue 受控组件）
+  // 填写输入框（兼容 React/Vue 受控组件 + U校园 SPA 的"先点击激活"要求）
   async function fillInput(element, value) {
-    // 聚焦
+    const target = String(value ?? '');
+
+    // U校园模板标记了 needClickWrapper:true：空位要先点击激活，
+    // 框架的 v-model / onChange 才会挂上。选词填空路径本来就有点击，
+    // 普通填空之前漏了这一步。
+    element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     element.focus();
-    await sleep(50);
+    await sleep(80);
 
-    // React 受控组件：通过原生 setter 触发框架响应
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLInputElement.prototype, 'value'
-    ).set;
-    const nativeTextAreaSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLTextAreaElement.prototype, 'value'
-    ).set;
-    const setter = element.tagName === 'TEXTAREA' ? nativeTextAreaSetter : nativeSetter;
+    const isEditable =
+      element.isContentEditable ||
+      element.tagName === 'DIV' ||
+      element.getAttribute?.('contenteditable') === 'true';
+    const readValue = () => (isEditable ? element.textContent : element.value);
 
-    // 清空
-    setter.call(element, '');
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-    await sleep(30);
+    const setNative = (v) => {
+      if (isEditable) {
+        element.textContent = v;
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        range.collapse(false);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } else {
+        const proto = element.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(element, v);
+        else element.value = v;
+      }
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+    };
 
-    // 写入新值
-    setter.call(element, value);
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-    element.dispatchEvent(new Event('change', { bubbles: true }));
+    // 清空 -> 写入，用原生 setter 触发框架的受控更新
+    setNative('');
+    await sleep(40);
+    setNative(target);
 
-    // 模拟键盘输入
-    element.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
-    element.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+    // 补一轮带 key 的键盘事件：不少框架只认真实按键，
+    // 之前不带 key 的空 KeyboardEvent 等于没发。
+    for (const ch of target) {
+      element.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }));
+      element.dispatchEvent(new KeyboardEvent('keypress', { key: ch, bubbles: true }));
+      element.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
+    }
+    await sleep(100);
 
+    // 写后校验：若被框架回滚，按字符逐次重填
+    if (readValue() !== target) {
+      console.warn(
+        '[AI答题助手] 值被框架回滚，改用逐字输入:',
+        JSON.stringify(readValue()), '->', JSON.stringify(target)
+      );
+      setNative('');
+      for (const ch of target) {
+        setNative(readValue() + ch);
+        await sleep(35);
+      }
+      await sleep(100);
+    }
+
+    // 延迟 blur，避免 blur 校验把刚写进去的值弹回原样
+    await sleep(150);
     element.blur();
   }
 
@@ -1721,26 +1796,24 @@ ${payload}`;
       input.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
       input.dispatchEvent(new Event('input', { bubbles: true }));
+      // input 的 click 已经冒泡到父级，不要再点一次，否则等于点两下（选中又被取消）
+      return;
     }
 
-    // 3. 点击元素本身
-    element.dispatchEvent(
-      new MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        view: window,
-      })
-    );
-
-    // 4. 尝试直接调用click方法
+    // 3. 没有内部 input（例如新版 U校园的 div.option）：
+    // 完整鼠标序列，但只触发一次 click。
+    // 原代码先 dispatchEvent(click) 又 element.click()，点了两下，
+    // 结果就是"看起来没反应"。
+    element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    await sleep(30);
+    element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
     if (typeof element.click === "function") {
       element.click();
+    } else {
+      element.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, view: window })
+      );
     }
-
-    // 5. 对于某些框架，可能需要触发mousedown/mouseup
-    element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-    await sleep(50);
-    element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
   }
 
   // Scroll to element
